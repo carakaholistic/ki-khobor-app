@@ -489,7 +489,7 @@
 /*489*/       if (mounted && !silent) {
 /*490*/         setState(() {
 /*491*/           _loading = false;
-/*492*/           _error = 'Could not refresh live feed. Check internet or open Bookmark for offline reading.';
+/*492*/           _error = 'Unable to retrieve live feed. Check internet or open Bookmark for offline reading.';
 /*493*/         });
 /*494*/       }
 /*495*/     }
@@ -567,7 +567,7 @@
 /*567*/       context: context,
 /*568*/       builder: (ctx) => StatefulBuilder(
 /*569*/         builder: (ctx, setDlgState) => AlertDialog(
-/*570*/           title: const Text('Add News Portal', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+/*570*/           title: const Text('Add New News Portal', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
 /*571*/           content: SizedBox(
 /*572*/             width: 420,
 /*573*/             child: Column(
@@ -575,7 +575,7 @@
 /*575*/               crossAxisAlignment: CrossAxisAlignment.start,
 /*576*/               children: [
 /*577*/                 const Text(
-/*578*/                   'Add a New News Portal. Enter the link of the news portal/feed which you would like to view news from',
+/*578*/                   'Enter the link of the news portal/feed from which you would like to view the news',
 /*579*/                   style: TextStyle(color: KiColors.goldSoft, fontSize: 15.5, height: 1.45),
 /*580*/                 ),
 /*581*/                 const SizedBox(height: 14),
@@ -719,7 +719,7 @@
 /*719*/                       crossAxisAlignment: CrossAxisAlignment.start,
 /*720*/                       children: [
 /*721*/                         Text('Ki Khobor?', style: TextStyle(color: KiColors.goldBright, fontSize: 22, fontWeight: FontWeight.bold)),
-/*722*/                         Text('Fresh News (Last 36 Hours)', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 12.5)),
+/*722*/                         Text('Fresh News From Last 24 Hours', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 12.5)),
 /*723*/                       ],
 /*724*/                     ),
 /*725*/                   ],
@@ -729,7 +729,7 @@
 /*729*/               ListTile(
 /*730*/                 leading: const Icon(Icons.bookmarks_rounded, color: KiColors.goldBright),
 /*731*/                 title: const Text('Bookmark', style: TextStyle(color: KiColors.goldSoft, fontSize: 18, fontWeight: FontWeight.w600)),
-/*732*/                 subtitle: const Text('Offline articles (24h auto-clear & Heart pinned)', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
+/*732*/                 subtitle: const Text('Offline articles with 24h auto-clear & heart pinning to keep permanently!', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
 /*733*/                 onTap: () {
 /*734*/                   Navigator.of(context).pop();
 /*735*/                   Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BookmarksScreen()));
@@ -745,8 +745,8 @@
 /*745*/               const Divider(color: KiColors.borderTeal, indent: 16, endIndent: 16),
 /*746*/               ListTile(
 /*747*/                 leading: const Icon(Icons.add_circle_outline_rounded, color: KiColors.goldAntique),
-/*748*/                 title: const Text('Add News Portal', style: TextStyle(color: KiColors.goldSoft, fontSize: 17, fontWeight: FontWeight.w600)),
-/*749*/                 subtitle: const Text('Enter any official portal or RSS feed link', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
+/*748*/                 title: const Text('Add New News Portal', style: TextStyle(color: KiColors.goldSoft, fontSize: 17, fontWeight: FontWeight.w600)),
+/*749*/                 subtitle: const Text('Enter any official news portal or RSS feed link', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
 /*750*/                 onTap: _showAddPortalDialog,
 /*751*/               ),
 /*752*/               const Divider(color: KiColors.borderTeal, indent: 16, endIndent: 16),
@@ -778,7 +778,7 @@
 /*778*/                   children: [
 /*779*/                     const Text('UPDATE AVAILABLE!', style: TextStyle(color: KiColors.goldBright, fontSize: 15.5, fontWeight: FontWeight.w800, letterSpacing: 0.5)),
 /*780*/                     const SizedBox(height: 4),
-/*781*/                     const Text('A new version of this app is now available. Would you like to update?', style: TextStyle(color: KiColors.goldSoft, fontSize: 14, height: 1.35)),
+/*781*/                     const Text('A new version of this app is now ready, while you use this version. Would you like to update?', style: TextStyle(color: KiColors.goldSoft, fontSize: 14, height: 1.35)),
 /*782*/                     const SizedBox(height: 10),
 /*783*/                     Row(
 /*784*/                       mainAxisAlignment: MainAxisAlignment.end,
@@ -836,8 +836,8 @@
 /*836*/           padding: const EdgeInsets.all(24),
 /*837*/           child: Text(
 /*838*/             _selectedLanguage == 'all'
-/*839*/                 ? 'No news articles published in the last 36 hours right now.\nTap Refresh at the top to check again.'
-/*840*/                 : 'No $_selectedLanguageLabel news articles published in the last 36 hours right now.\nSwitch Filter News Language to All in the menu or tap Refresh.',
+/*839*/                 ? 'No news articles published in the last 24 hours.\nTap Refresh icon at the top to check again.'
+/*840*/                 : 'No $_selectedLanguageLabel news articles published in the last 24 hours.\nSwitch Filter News Language to All in the menu or tap Refresh.',
 /*841*/             textAlign: TextAlign.center,
 /*842*/             style: const TextStyle(color: KiColors.tealTextSoft, fontSize: 16, height: 1.5),
 /*843*/           ),
@@ -957,7 +957,7 @@
 /*957*/                   child: Padding(
 /*958*/                     padding: EdgeInsets.all(24),
 /*959*/                     child: Text(
-/*960*/                       'No offline bookmarked articles right now.\nTap any news snippet on the home screen to save it automatically for 24 hours.',
+/*960*/                       'No bookmarked articles right now.\nTap any news snippet on the home screen to save it here for 24 hours.',
 /*961*/                       textAlign: TextAlign.center,
 /*962*/                       style: TextStyle(color: KiColors.tealTextSoft, fontSize: 16, height: 1.5),
 /*963*/                     ),
@@ -1247,7 +1247,7 @@
 /*1247*/               ),
 /*1248*/               onPressed: _openAudioNewsPicker,
 /*1249*/               icon: Icon(_isSpeaking ? Icons.stop_circle_rounded : Icons.volume_up_rounded, size: 20),
-/*1250*/               label: Text(_isSpeaking ? 'Stop Audio' : 'Audio News', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
+/*1250*/               label: Text(_isSpeaking ? 'Stop Audio' : 'Read News For Me', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
 /*1251*/             ),
 /*1252*/           ],
 /*1253*/         ),
