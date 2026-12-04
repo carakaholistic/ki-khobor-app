@@ -1,0 +1,123 @@
+name: Build Ki Khobor APK & Web App
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build-android-and-web:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Generate Android & Web platform files + Custom Teal/Gold App Icons
+        run: |
+          MAIN_FILE=$(find . -maxdepth 4 -name "main.dart" | head -n 1)
+          PUBSPEC_FILE=$(find . -maxdepth 4 -name "pubspec.yaml" | head -n 1)
+          MANIFEST_FILE=$(find . -maxdepth 4 -name "AndroidManifest.xml" | head -n 1)
+          ICON_FILE=$(find . -maxdepth 4 -name "app_icon.png" | head -n 1)
+          echo "Located: MAIN=$MAIN_FILE PUBSPEC=$PUBSPEC_FILE MANIFEST=$MANIFEST_FILE ICON=$ICON_FILE"
+          cp "$MAIN_FILE" /tmp/ki_main.dart
+          cp "$PUBSPEC_FILE" /tmp/ki_pubspec.yaml
+          cp "$MANIFEST_FILE" /tmp/ki_manifest.xml
+          cp "$ICON_FILE" /tmp/ki_icon.png
+          flutter create . --project-name ki_khobor --org com.kikhobor --platforms=android,web
+          mkdir -p lib android/app/src/main/res/drawable assets
+          cp /tmp/ki_main.dart lib/main.dart
+          cp /tmp/ki_pubspec.yaml pubspec.yaml
+          cp /tmp/ki_manifest.xml android/app/src/main/AndroidManifest.xml
+          cp /tmp/ki_icon.png assets/app_icon.png
+          cp /tmp/ki_icon.png android/app/src/main/res/drawable/tv_banner.png
+
+          python3 -m pip install --break-system-packages --quiet pillow || true
+          python3 - << 'PY'
+          from PIL import Image
+          src = Image.open("assets/app_icon.png").convert("RGBA")
+          sizes = {
+              "android/app/src/main/res/mipmap-mdpi/ic_launcher.png": 48,
+              "android/app/src/main/res/mipmap-hdpi/ic_launcher.png": 72,
+              "android/app/src/main/res/mipmap-xhdpi/ic_launcher.png": 96,
+              "android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png": 144,
+              "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png": 192,
+              "web/favicon.png": 64,
+              "web/icons/Icon-192.png": 192,
+              "web/icons/Icon-512.png": 512,
+              "web/icons/Icon-maskable-192.png": 192,
+              "web/icons/Icon-maskable-512.png": 512,
+          }
+          for path, sz in sizes.items():
+              src.resize((sz, sz), Image.Resampling.LANCZOS).save(path)
+
+          banner = Image.new("RGBA", (320, 180), (3, 31, 30, 255))
+          icon_tv = src.resize((160, 160), Image.Resampling.LANCZOS)
+          banner.paste(icon_tv, (80, 10), icon_tv)
+          banner.save("android/app/src/main/res/drawable/tv_banner.png")
+          print("Generated all Android Phone, Android TV banner & Web icons!")
+          PY
+
+      - name: Fetch dependencies
+        run: flutter pub get
+
+      - name: Build universal Android Phone + Android TV APK
+        run: flutter build apk --release --dart-define=APP_BUILD_NUMBER=${{ github.run_number }}
+
+      - name: Sign APK with permanent keystore for seamless updates
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+            "$APKSIGNER" sign --ks release.jks --ks-key-alias kikhobor \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" --key-pass "pass:$KEYSTORE_PASSWORD" \
+              --out ki-khobor.apk build/app/outputs/flutter-apk/app-release.apk
+          else
+            cp build/app/outputs/flutter-apk/app-release.apk ki-khobor.apk
+          fi
+
+      - name: Publish 1-click APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Ki Khobor? Latest Release
+          body: "Single-click universal APK for Android Smartphones and Android TV boxes."
+          files: ki-khobor.apk
+
+      - name: Build Desktop/Laptop Web App
+        run: flutter build web --release --base-href "/ki-khobor-app/"
+
+      - name: Publish version.json for in-app update banner
+        run: |
+          echo '{"version_code": ${{ github.run_number }}, "apk_url": "https://github.com/carakaholistic/ki-khobor-app/releases/latest/download/ki-khobor.apk"}' > build/web/version.json
+
+      - name: Upload Web App to GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+      - name: Deploy Web App to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
