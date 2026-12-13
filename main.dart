@@ -1096,45 +1096,58 @@ ElevatedButton(
 /*974*/ }
 
 /*976*/ // === [17] ARTICLE READER SCREEN: Top-Left Audio News, Top-Right Heart & Sticky Bottom Remove Tab ===
-/*977*/ class ArticleReaderScreen extends StatefulWidget {
-/*978*/   final NewsArticle article;
-/*979*/   final bool initialPinned;
-/*980*/   final bool openedFromBookmarks;
-/*981*/   const ArticleReaderScreen({
-/*982*/     super.key,
-/*983*/     required this.article,
-/*984*/     required this.initialPinned,
-/*985*/     required this.openedFromBookmarks,
-/*986*/   });
-/*987*/   @override
-/*988*/   State<ArticleReaderScreen> createState() => _ArticleReaderScreenState();
-/*989*/ }
-/*990*/ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
-/*991*/   final FlutterTts _tts = FlutterTts();
-/*992*/   late bool _isPinned;
-/*993*/   bool _isSpeaking = false;
-/*994*/   bool _stopRequested = false;
-/*995*/   List<Map<String, String>> _playableVoices = [];
-/*996*/   @override
-/*997*/   void initState() {
-/*998*/     super.initState();
-/*999*/     _isPinned = widget.initialPinned;
-/*1000*/     _initTts();
-/*1001*/   }
-/*1002*/   @override
-/*1003*/   void dispose() {
-/*1004*/     _stopRequested = true;
-/*1005*/     _tts.stop();
-/*1006*/     super.dispose();
-/*1007*/   }
+class ArticleReaderScreen extends StatefulWidget {
+  final NewsArticle article;
+  final bool openedFromBookmarks;
+  final List<NewsArticle> homeArticles;
+  final int currentIndex;
+  final bool autoStartAudio;
+  final Map<String, String>? autoVoice;
+  const ArticleReaderScreen({
+    super.key,
+    required this.article,
+    required this.openedFromBookmarks,
+    this.homeArticles = const [],
+    this.currentIndex = -1,
+    this.autoStartAudio = false,
+    this.autoVoice,
+  });
+  @override
+  State<ArticleReaderScreen> createState() => _ArticleReaderScreenState();
+}
+class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
+  final FlutterTts _tts = FlutterTts();
+  bool _isSpeaking = false;
+  bool _stopRequested = false;
+  List> _playableVoices = [];
+  @override
+  void initState() {
+    super.initState();
+    _initTts();
+  }
+  @override
+  void dispose() {
+    _stopRequested = true;
+    _tts.stop();
+    super.dispose();
+  }
 
-/*1009*/   // === [18] AUDIO NEWS (TTS): Natural Indian Voices (bn-IN / en-IN), Active Filter & Chunked Playback ===
-/*1010*/   Future<void> _initTts() async {
-/*1011*/     await _tts.awaitSpeakCompletion(true);
-/*1012*/     await _tts.setVolume(1.0);
-/*1013*/     await _tts.setSpeechRate(widget.article.lang == 'bn' ? 0.45 : 0.48);
-/*1014*/     await _refreshPlayableVoices();
-/*1015*/   }
+  // === [18] AUDIO NEWS (TTS): Natural Indian Voices (bn-IN / en-IN), Active Filter & Chunked Playback ===
+  Future<void> _initTts() async {
+    await _tts.awaitSpeakCompletion(true);
+    await _tts.setVolume(1.0);
+    await _tts.setSpeechRate(widget.article.lang == 'bn' ? 0.45 : 0.48);
+    final voices = await _refreshPlayableVoices();
+    if (widget.autoStartAudio && mounted && !_stopRequested) {
+      final preferred = widget.autoVoice;
+      final preferredLoc = (preferred?['locale'] ?? '').toLowerCase();
+      final matchesLang = preferred != null &&
+          ((widget.article.lang == 'bn' && preferredLoc.startsWith('bn')) ||
+              (widget.article.lang != 'bn' && preferredLoc.startsWith('en')));
+      final chosen = matchesLang ? preferred : (voices.isNotEmpty ? voices.first : <String, String>{'name': '', 'locale': widget.article.lang == 'bn' ? 'bn-IN' : 'en-IN'});
+      await _speakArticleInChunks(chosen);
+    }
+  }
 /*1016*/   int _voiceQualityScore(String name, String locale) {
 /*1017*/     final lowName = name.toLowerCase();
 /*1018*/     final lowLoc = locale.toLowerCase();
