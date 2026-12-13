@@ -1210,7 +1210,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   final FlutterTts _tts = FlutterTts();
   bool _isSpeaking = false;
   bool _stopRequested = false;
-  List> _playableVoices = [];
+  List _playableVoices = [];
   @override
   void initState() {
     super.initState();
