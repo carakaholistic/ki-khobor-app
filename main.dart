@@ -603,15 +603,22 @@ static Future<String?> addPortalUrl(String rawInput) async {
 /*494*/       }
 /*495*/     }
 /*496*/   }
-/*497*/   Future<void> _openArticle(NewsArticle article) async {
-/*498*/     final rec = await BookmarkStore.autoSaveOnOpen(article);
-/*499*/     if (!mounted) return;
-/*500*/     await Navigator.of(context).push(
-/*501*/       MaterialPageRoute(
-/*502*/         builder: (_) => ArticleReaderScreen(article: article, initialPinned: rec.isPinned, openedFromBookmarks: false),
-/*503*/       ),
-/*504*/     );
-/*505*/   }
+Future<void> _openArticle(NewsArticle article) async {
+    await BookmarkStore.autoSaveOnOpen(article);
+    if (!mounted) return;
+    final visible = _filteredArticles;
+    final idx = visible.indexWhere((a) => a.id == article.id);
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ArticleReaderScreen(
+          article: article,
+          openedFromBookmarks: false,
+          homeArticles: visible,
+          currentIndex: idx,
+        ),
+      ),
+    );
+  }
 
 /*507*/   // === [11] HAMBURGER MENU DIALOG: Filter News Language (All / Bengali / English) ===
 /*508*/   void _showLanguageFilterDialog() {
