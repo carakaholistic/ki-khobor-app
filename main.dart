@@ -1057,43 +1057,87 @@ ElevatedButton(
 /*935*/       });
 /*936*/     }
 /*937*/   }
-/*938*/   Future<void> _openBookmarked(NewsArticle article) async {
-/*939*/     final rec = _bookmarks.firstWhere((b) => b.article.id == article.id);
-/*940*/     await Navigator.of(context).push(
-/*941*/       MaterialPageRoute(builder: (_) => ArticleReaderScreen(article: article, initialPinned: rec.isPinned, openedFromBookmarks: true)),
-/*942*/     );
-/*943*/     await _reload();
-/*944*/   }
-/*945*/   @override
-/*946*/   Widget build(BuildContext context) {
-/*947*/     final isTvOrWide = MediaQuery.of(context).size.width >= 840;
-/*948*/     return Scaffold(
-/*949*/       appBar: AppBar(
-/*950*/         title: const Text('Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.w700)),
-/*951*/         bottom: PreferredSize(preferredSize: const Size.fromHeight(1.5), child: Container(height: 1.5, color: KiColors.goldAntique.withValues(alpha: 0.6))),
-/*952*/       ),
-/*953*/       body: _loading
-/*954*/           ? const Center(child: CircularProgressIndicator(color: KiColors.goldBright))
-/*955*/           : _bookmarks.isEmpty
-/*956*/               ? const Center(
-/*957*/                   child: Padding(
-/*958*/                     padding: EdgeInsets.all(24),
-/*959*/                     child: Text(
-/*960*/                       'No bookmarked articles right now.\nTap any news snippet on the home screen to save it here for 24 hours.',
-/*961*/                       textAlign: TextAlign.center,
-/*962*/                       style: TextStyle(color: KiColors.tealTextSoft, fontSize: 16, height: 1.5),
-/*963*/                     ),
-/*964*/                   ),
-/*965*/                 )
-/*966*/               : NewsSnippetCollection(
-/*967*/                   articles: _bookmarks.map((b) => b.article).toList(),
-/*968*/                   isTvOrWide: isTvOrWide,
-/*969*/                   pinnedIds: _bookmarks.where((b) => b.isPinned).map((b) => b.article.id).toSet(),
-/*970*/                   onOpen: _openBookmarked,
-/*971*/                 ),
-/*972*/     );
-/*973*/   }
-/*974*/ }
+Future<void> _openBookmarked(NewsArticle article) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => ArticleReaderScreen(article: article, openedFromBookmarks: true)),
+    );
+    await _reload();
+  }
+  Future<void> _toggleHeart(NewsArticle article) async {
+    final next = await BookmarkStore.togglePin(article.id);
+    await _reload();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(next ? 'Saved forever in Bookmark (Heart pinned).' : 'Unpinned — will auto-clear 24 hours after opening.'),
+          backgroundColor: KiColors.surfaceFocusTeal,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+  Future<void> _confirmRemoveBookmark(NewsArticle article) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        content: const Text('Do you want to permanently remove this news article from Bookmark?', style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, height: 1.45)),
+        actions: [
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(foregroundColor: KiColors.tealTextSoft, side: const BorderSide(color: KiColors.goldAntique)),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('No', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Yes', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await BookmarkStore.removePermanently(article.id);
+      await _reload();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Article permanently removed from Bookmark.'), backgroundColor: KiColors.surfaceFocusTeal),
+        );
+      }
+    }
+  }
+  @override
+  Widget build(BuildContext context) {
+    final isTvOrWide = MediaQuery.of(context).size.width >= 840;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.w700)),
+        bottom: PreferredSize(preferredSize: const Size.fromHeight(1.5), child: Container(height: 1.5, color: KiColors.goldAntique.withValues(alpha: 0.6))),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator(color: KiColors.goldBright))
+          : _bookmarks.isEmpty
+              ? const Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text(
+                      'No bookmarked articles right now.\nTap any news snippet on the home screen to save it here for 24 hours.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: KiColors.tealTextSoft, fontSize: 16, height: 1.5),
+                    ),
+                  ),
+                )
+              : NewsSnippetCollection(
+                  articles: _bookmarks.map((b) => b.article).toList(),
+                  isTvOrWide: isTvOrWide,
+                  pinnedIds: _bookmarks.where((b) => b.isPinned).map((b) => b.article.id).toSet(),
+                  onOpen: _openBookmarked,
+                  onTogglePin: _toggleHeart,
+                  onRemoveBookmark: _confirmRemoveBookmark,
+                ),
+    );
+  }
+}
 
 /*976*/ // === [17] ARTICLE READER SCREEN: Top-Left Audio News, Top-Right Heart & Sticky Bottom Remove Tab ===
 class ArticleReaderScreen extends StatefulWidget {
