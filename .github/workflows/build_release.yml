@@ -81,7 +81,7 @@ jobs:
         run: flutter pub get
 
       - name: Build universal Android Phone + Android TV APK
-        run: flutter build apk --release --dart-define=APP_BUILD_NUMBER=${{ github.run_number }}
+        run: flutter build apk --release --dart-define=APP_BUILD_NUMBER=${{ github.run_number }} --dart-define=PORTAL_SYNC_URL=${{ secrets.PORTAL_SYNC_URL }}
 
       - name: Sign APK with permanent keystore for seamless updates
         env:
@@ -107,7 +107,7 @@ jobs:
           files: ki-khobor.apk
 
       - name: Build Desktop/Laptop Web App
-        run: flutter build web --release --base-href "/ki-khobor-app/"
+        run: flutter build web --release --base-href "/ki-khobor-app/" --dart-define=PORTAL_SYNC_URL=${{ secrets.PORTAL_SYNC_URL }}
 
       - name: Publish version.json for in-app update banner
         run: |
