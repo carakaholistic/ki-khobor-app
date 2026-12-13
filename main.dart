@@ -16,6 +16,7 @@
 /*016*/ const String kVersionCheckUrl = 'https://carakaholistic.github.io/ki-khobor-app/version.json';
 /*017*/ const String kWebAppUrl = 'https://carakaholistic.github.io/ki-khobor-app/';
 /*018*/ const String kApkDownloadUrl = 'https://github.com/carakaholistic/ki-khobor-app/releases/latest/download/ki-khobor.apk';
+const String kPortalSyncUrl = String.fromEnvironment('PORTAL_SYNC_URL', defaultValue: '');
 /*019*/ const String kBookmarksKey = 'ki_khobor_bookmarks_v1';
 /*020*/ const String kCustomPortalsKey = 'ki_khobor_custom_portals_v1';
 /*021*/ const int kBookmarkExpireMs = 24 * 60 * 60 * 1000;
@@ -173,27 +174,135 @@
 /*173*/     final prefs = await SharedPreferences.getInstance();
 /*174*/     return prefs.getStringList(kCustomPortalsKey) ?? [];
 /*175*/   }
-/*176*/   static Future<String?> addPortalUrl(String rawInput) async {
-/*177*/     var cleaned = rawInput.trim();
-/*178*/     if (cleaned.isEmpty) return 'Please enter a valid news portal or RSS link.';
-/*179*/     if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
-/*180*/       cleaned = 'https://$cleaned';
-/*181*/     }
-/*182*/     final uri = Uri.tryParse(cleaned);
-/*183*/     if (uri == null || uri.host.isEmpty || !uri.host.contains('.')) {
-/*184*/       return 'Invalid URL format. Example: https://example.com/rss';
-/*185*/     }
-/*186*/     if (isBlockedHost(cleaned)) {
-/*187*/       return 'Bangladesh (.bd) portals are excluded by app rules.';
-/*188*/     }
-/*189*/     final existing = await loadPortals();
-/*190*/     if (!existing.contains(cleaned)) {
-/*191*/       existing.add(cleaned);
-/*192*/       final prefs = await SharedPreferences.getInstance();
-/*193*/       await prefs.setStringList(kCustomPortalsKey, existing);
-/*194*/     }
-/*195*/     return null;
-/*196*/   }
+static Future<String?> addPortalUrl(String rawInput) async {
+    var cleaned = rawInput.trim();
+    if (cleaned.isEmpty) return 'Please enter a valid news portal or RSS link.';
+    if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
+      cleaned = 'https://$cleaned';
+    }
+    final uri = Uri.tryParse(cleaned);
+    if (uri == null || uri.host.isEmpty || !uri.host.contains('.')) {
+      return 'Invalid URL format. Example: https://example.com/rss';
+    }
+    if (isBlockedHost(cleaned)) {
+      return 'Bangladesh (.bd) portals are excluded by app rules.';
+    }
+    final discovered = await _discoverAllSectionFeeds(cleaned);
+    final existing = await loadPortals();
+    var added = false;
+    for (final feedUrl in discovered) {
+      if (!isBlockedHost(feedUrl) && !existing.contains(feedUrl)) {
+        existing.add(feedUrl);
+        added = true;
+      }
+    }
+    if (added) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(kCustomPortalsKey, existing);
+    }
+    unawaited(_syncFeedsAcrossDevices(uri.host.replaceFirst('www.', ''), discovered));
+    return null;
+  }
+
+  static Future<List<String>> _discoverAllSectionFeeds(String portalUrl) async {
+    final baseUri = Uri.parse(portalUrl);
+    final host = baseUri.host.replaceFirst('www.', '');
+    final validFeeds = <String>[];
+    final seen = <String>{};
+    bool isXmlFeed(String body) => body.contains('<item') || body.contains('<entry');
+
+    final initialBody = await _fetchTextWithCorsFallback(portalUrl);
+    if (initialBody != null && isXmlFeed(initialBody)) {
+      return [portalUrl];
+    }
+
+    final candidates = <String>[];
+    if (initialBody != null) {
+      candidates.addAll(_extractFeedLinksFromHtml(baseUri, initialBody));
+    }
+
+    // Follow an RSS directory page (e.g. /rss or /rss-feeds) one level deep for section feeds
+    final dirPages = candidates.where((u) => !u.endsWith('.xml') && (u.toLowerCase().contains('/rss') || u.toLowerCase().contains('/feed'))).take(3).toList();
+    for (final dirUrl in dirPages) {
+      final dirBody = await _fetchTextWithCorsFallback(dirUrl);
+      if (dirBody == null) continue;
+      if (isXmlFeed(dirBody)) {
+        if (seen.add(dirUrl)) validFeeds.add(dirUrl);
+      } else {
+        candidates.addAll(_extractFeedLinksFromHtml(Uri.parse(dirUrl), dirBody));
+      }
+    }
+
+    // Probe standard CMS paths if HTML exposed no links
+    if (candidates.isEmpty && validFeeds.isEmpty) {
+      for (final path in ['/feed/', '/rss', '/rss.xml', '/feed.xml', '/atom.xml', '/news/rss', '/index.xml']) {
+        candidates.add(baseUri.resolve(path).toString());
+      }
+    }
+
+    // Validate each discovered section feed (cap at 12 per portal to keep memory low)
+    for (final url in candidates) {
+      if (validFeeds.length >= 12) break;
+      if (!seen.add(url) || isBlockedHost(url)) continue;
+      final lower = url.toLowerCase();
+      if (lower.contains('/comments/') || lower.contains('comment')) continue;
+      final body = await _fetchTextWithCorsFallback(url);
+      if (body != null && isXmlFeed(body)) {
+        validFeeds.add(url);
+      }
+    }
+
+    // Guaranteed fallback if portal has no public RSS feed at all
+    if (validFeeds.isEmpty) {
+      final isBn = initialBody != null && RegExp(r'[\u0980-\u09FF]').hasMatch(initialBody);
+      final langParam = isBn ? 'hl=bn&gl=IN&ceid=IN:bn' : 'hl=en-IN&gl=IN&ceid=IN:en';
+      validFeeds.add('https://news.google.com/rss/search?q=site:$host&$langParam');
+    }
+    return validFeeds;
+  }
+
+  static List<String> _extractFeedLinksFromHtml(Uri baseUri, String html) {
+    final found = <String>[];
+    final seen = <String>{};
+    void addUrl(String raw) {
+      final resolved = baseUri.resolve(raw.trim()).toString();
+      if (resolved.startsWith('http') && !isBlockedHost(resolved) && seen.add(resolved)) {
+        found.add(resolved);
+      }
+    }
+
+    // Order-independent <link> tags (handles both type-before-href and href-before-type)
+    for (final tag in RegExp(r'<link\b[^>]+>', caseSensitive: false).allMatches(html)) {
+      final t = tag.group(0) ?? '';
+      if (!RegExp(r'application/(?:rss|atom)\+xml', caseSensitive: false).hasMatch(t)) continue;
+      final href = RegExp(r'''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(t)?.group(1);
+      if (href != null) addUrl(href);
+    }
+
+    // Anchor links pointing to RSS/Atom/XML section feeds
+    for (final m in RegExp(r'''<a\b[^>]+href=["']([^"']+)["']''', caseSensitive: false).allMatches(html)) {
+      final href = m.group(1) ?? '';
+      final low = href.toLowerCase();
+      if (low.contains('rss') || low.contains('feed') || low.contains('atom') || low.endsWith('.xml')) {
+        if (!low.contains('facebook.com') && !low.contains('twitter.com') && !low.contains('youtube.com')) {
+          addUrl(href);
+        }
+      }
+    }
+    return found;
+  }
+
+  static Future<void> _syncFeedsAcrossDevices(String sourceName, List<String> feedUrls) async {
+    if (kPortalSyncUrl.isEmpty || feedUrls.isEmpty) return;
+    try {
+      final isBn = feedUrls.any((u) => u.contains('hl=bn'));
+      await http.post(
+        Uri.parse(kPortalSyncUrl),
+        headers: {'Content-Type': 'text/plain'},
+        body: jsonEncode({'name': sourceName, 'lang': isBn ? 'bn' : 'en', 'feeds': feedUrls}),
+      ).timeout(const Duration(seconds: 12));
+    } catch (_) {}
+  }
 /*197*/   static Future<String?> _fetchTextWithCorsFallback(String url) async {
 /*198*/     final candidates = kIsWeb
 /*199*/         ? <String>[
@@ -547,14 +656,25 @@
 /*547*/   void _showAddPortalDialog() {
 /*548*/     Navigator.of(context).pop();
 /*549*/     final controller = TextEditingController();
-/*550*/     String? errorMsg;
-/*551*/     Future<void> submitPortal(BuildContext ctx, StateSetter setDlgState) async {
-/*552*/       final err = await CustomPortalStore.addPortalUrl(controller.text);
-/*553*/       if (err != null) {
-/*554*/         setDlgState(() => errorMsg = err);
-/*555*/         return;
-/*556*/       }
-/*557*/       if (!ctx.mounted) return;
+String? errorMsg;
+    var isScanning = false;
+    Future<void> submitPortal(BuildContext ctx, StateSetter setDlgState) async {
+      if (isScanning) return;
+      setDlgState(() {
+        isScanning = true;
+        errorMsg = null;
+      });
+      final err = await CustomPortalStore.addPortalUrl(controller.text);
+      if (err != null) {
+        if (ctx.mounted) {
+          setDlgState(() {
+            isScanning = false;
+            errorMsg = err;
+          });
+        }
+        return;
+      }
+      if (!ctx.mounted) return;
 /*558*/       Navigator.of(ctx).pop();
 /*559*/       if (mounted) {
 /*560*/         ScaffoldMessenger.of(context).showSnackBar(
@@ -602,11 +722,13 @@
 /*602*/           ),
 /*603*/           actions: [
 /*604*/             TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel', style: TextStyle(color: KiColors.tealTextSoft))),
-/*605*/             ElevatedButton(
-/*606*/               style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
-/*607*/               onPressed: () => submitPortal(ctx, setDlgState),
-/*608*/               child: const Text('Enter', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15.5)),
-/*609*/             ),
+ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
+              onPressed: isScanning ? null : () => submitPortal(ctx, setDlgState),
+              child: isScanning
+                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2.2, color: KiColors.bgDeepTeal))
+                  : const Text('Enter', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15.5)),
+            ),
 /*610*/           ],
 /*611*/         ),
 /*612*/       ),
