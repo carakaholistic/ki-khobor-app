@@ -1274,167 +1274,148 @@ ElevatedButton(
 /*1152*/     if (buf.isNotEmpty) chunks.add(buf.toString().trim());
 /*1153*/     return chunks;
 /*1154*/   }
-/*1155*/   Future<void> _speakArticleInChunks(Map<String, String> voice) async {
-/*1156*/     _stopRequested = false;
-/*1157*/     await _tts.stop();
-/*1158*/     final locale = voice['locale'] ?? (widget.article.lang == 'bn' ? 'bn-IN' : 'en-IN');
-/*1159*/     await _tts.setLanguage(locale);
-/*1160*/     if ((voice['name'] ?? '').isNotEmpty) {
-/*1161*/       await _tts.setVoice({'name': voice['name']!, 'locale': locale});
-/*1162*/     }
-/*1163*/     await _tts.setSpeechRate(widget.article.lang == 'bn' ? 0.45 : 0.48);
-/*1164*/     await _tts.setPitch(1.0);
-/*1165*/     final chunks = _splitIntoSpeakableChunks('${widget.article.headline}। ${widget.article.fullText}');
-/*1166*/     if (mounted) setState(() => _isSpeaking = true);
-/*1167*/     for (final chunk in chunks) {
-/*1168*/       if (_stopRequested || !mounted) break;
-/*1169*/       final result = await _tts.speak(chunk);
-/*1170*/       if (result != 1 && !kIsWeb) {
-/*1171*/         if (mounted) {
-/*1172*/           ScaffoldMessenger.of(context).showSnackBar(
-/*1173*/             const SnackBar(content: Text('Selected voice could not play. Tap Refresh inside Audio News to pick another active voice.'), backgroundColor: KiColors.surfaceFocusTeal),
-/*1174*/           );
-/*1175*/         }
-/*1176*/         break;
-/*1177*/       }
-/*1178*/     }
-/*1179*/     if (mounted) setState(() => _isSpeaking = false);
-/*1180*/   }
+Future<void> _speakArticleInChunks(Map<String, String> voice) async {
+    _stopRequested = false;
+    await _tts.stop();
+    final locale = voice['locale'] ?? (widget.article.lang == 'bn' ? 'bn-IN' : 'en-IN');
+    await _tts.setLanguage(locale);
+    if ((voice['name'] ?? '').isNotEmpty) {
+      await _tts.setVoice({'name': voice['name']!, 'locale': locale});
+    }
+    await _tts.setSpeechRate(widget.article.lang == 'bn' ? 0.45 : 0.48);
+    await _tts.setPitch(1.0);
+    final chunks = _splitIntoSpeakableChunks('${widget.article.headline}। ${widget.article.fullText}');
+    if (mounted) setState(() => _isSpeaking = true);
+    var completedAll = true;
+    for (final chunk in chunks) {
+      if (_stopRequested || !mounted) {
+        completedAll = false;
+        break;
+      }
+      final result = await _tts.speak(chunk);
+      if (result != 1 && !kIsWeb) {
+        completedAll = false;
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Selected voice could not play. Tap Refresh inside Audio News to pick another active voice.'), backgroundColor: KiColors.surfaceFocusTeal),
+          );
+        }
+        break;
+      }
+    }
+    final nextIndex = widget.currentIndex - 1;
+    if (completedAll && !_stopRequested && mounted && !widget.openedFromBookmarks && nextIndex >= 0 && nextIndex < widget.homeArticles.length) {
+      for (var tick = 0; tick < 40; tick++) {
+        if (_stopRequested || !mounted) break;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      if (!_stopRequested && mounted) {
+        final nextArticle = widget.homeArticles[nextIndex];
+        await BookmarkStore.autoSaveOnOpen(nextArticle);
+        if (!mounted || _stopRequested) return;
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(
+            builder: (_) => ArticleReaderScreen(
+              article: nextArticle,
+              openedFromBookmarks: false,
+              homeArticles: widget.homeArticles,
+              currentIndex: nextIndex,
+              autoStartAudio: true,
+              autoVoice: voice,
+            ),
+          ),
+        );
+        return;
+      }
+    }
+    if (mounted) setState(() => _isSpeaking = false);
+  }
 
-/*1182*/   // === [19] BOOKMARK ACTIONS: Heart Pin Toggle & Permanent Removal Confirmation ===
-/*1183*/   Future<void> _toggleHeart() async {
-/*1184*/     final next = await BookmarkStore.togglePin(widget.article.id);
-/*1185*/     if (mounted) {
-/*1186*/       setState(() => _isPinned = next);
-/*1187*/       ScaffoldMessenger.of(context).showSnackBar(
-/*1188*/         SnackBar(
-/*1189*/           content: Text(next ? 'Saved forever in Bookmark (Heart pinned).' : 'Unpinned — will auto-clear 24 hours after opening.'),
-/*1190*/           backgroundColor: KiColors.surfaceFocusTeal,
-/*1191*/           duration: const Duration(seconds: 2),
-/*1192*/         ),
-/*1193*/       );
-/*1194*/     }
-/*1195*/   }
-/*1196*/   Future<void> _confirmRemoveBookmark() async {
-/*1197*/     final confirmed = await showDialog<bool>(
-/*1198*/       context: context,
-/*1199*/       builder: (ctx) => AlertDialog(
-/*1200*/         title: const Text('Remove Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
-/*1201*/         content: const Text('Do you want to permanently remove this news article from Bookmark?', style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, height: 1.45)),
-/*1202*/         actions: [
-/*1203*/           OutlinedButton(
-/*1204*/             style: OutlinedButton.styleFrom(foregroundColor: KiColors.tealTextSoft, side: const BorderSide(color: KiColors.goldAntique)),
-/*1205*/             onPressed: () => Navigator.of(ctx).pop(false),
-/*1206*/             child: const Text('No', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-/*1207*/           ),
-/*1208*/           ElevatedButton(
-/*1209*/             style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
-/*1210*/             onPressed: () => Navigator.of(ctx).pop(true),
-/*1211*/             child: const Text('Yes', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-/*1212*/           ),
-/*1213*/         ],
-/*1214*/       ),
-/*1215*/     );
-/*1216*/     if (confirmed == true) {
-/*1217*/       await BookmarkStore.removePermanently(widget.article.id);
-/*1218*/       if (!mounted) return;
-/*1219*/       if (widget.openedFromBookmarks) {
-/*1220*/         Navigator.of(context).pop();
-/*1221*/       } else {
-/*1222*/         setState(() => _isPinned = false);
-/*1223*/         ScaffoldMessenger.of(context).showSnackBar(
-/*1224*/           const SnackBar(content: Text('Article permanently removed from Bookmark.'), backgroundColor: KiColors.surfaceFocusTeal),
-/*1225*/         );
-/*1226*/       }
-/*1227*/     }
-/*1228*/   }
+  // === [19] ARTICLE DATE & TIME FORMATTER ===
+  String _formatArticleDateTime(String rawIso) {
+    final trimmed = rawIso.trim();
+    if (trimmed.isEmpty) return '';
+    final dt = DateTime.tryParse(trimmed)?.toLocal();
+    if (dt == null) return '';
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    final hour12 = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final min = dt.minute.toString().padLeft(2, '0');
+    final amPm = dt.hour >= 12 ? 'PM' : 'AM';
+    return '${dt.day.toString().padLeft(2, '0')} ${months[dt.month - 1]} ${dt.year}, $hour12:$min $amPm';
+  }
 
-/*1230*/   // === [20] ARTICLE READER LAYOUT: Scrollable Article + Floating Sticky Bottom Remove Bookmark Tab ===
-/*1231*/   @override
-/*1232*/   Widget build(BuildContext context) {
-/*1233*/     final isTvOrWide = MediaQuery.of(context).size.width >= 840;
-/*1234*/     return Scaffold(
-/*1235*/       appBar: AppBar(
-/*1236*/         automaticallyImplyLeading: false,
-/*1237*/         titleSpacing: 8,
-/*1238*/         title: Row(
-/*1239*/           children: [
-/*1240*/             IconButton(tooltip: 'Back', icon: const Icon(Icons.arrow_back_rounded, color: KiColors.tealTextSoft), onPressed: () => Navigator.of(context).pop()),
-/*1241*/             ElevatedButton.icon(
-/*1242*/               style: ElevatedButton.styleFrom(
-/*1243*/                 backgroundColor: _isSpeaking ? KiColors.goldAntique : KiColors.goldBright,
-/*1244*/                 foregroundColor: KiColors.bgDeepTeal,
-/*1245*/                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-/*1246*/                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-/*1247*/               ),
-/*1248*/               onPressed: _openAudioNewsPicker,
-/*1249*/               icon: Icon(_isSpeaking ? Icons.stop_circle_rounded : Icons.volume_up_rounded, size: 20),
-/*1250*/               label: Text(_isSpeaking ? 'Stop Audio' : 'Read News For Me', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
-/*1251*/             ),
-/*1252*/           ],
-/*1253*/         ),
-/*1254*/         actions: [
-/*1255*/           IconButton(
-/*1256*/             tooltip: _isPinned ? 'Pinned forever in Bookmark' : 'Pin forever in Bookmark',
-/*1257*/             icon: Icon(_isPinned ? Icons.favorite_rounded : Icons.favorite_border_rounded, color: KiColors.goldBright, size: 28),
-/*1258*/             onPressed: _toggleHeart,
-/*1259*/           ),
-/*1260*/           const SizedBox(width: 8),
-/*1261*/         ],
-/*1262*/         bottom: PreferredSize(preferredSize: const Size.fromHeight(1.5), child: Container(height: 1.5, color: KiColors.goldAntique.withValues(alpha: 0.6))),
-/*1263*/       ),
-/*1264*/       body: SafeArea(
-/*1265*/         child: Center(
-/*1266*/           child: ConstrainedBox(
-/*1267*/             constraints: const BoxConstraints(maxWidth: 820),
-/*1268*/             child: SingleChildScrollView(
-/*1269*/               padding: EdgeInsets.symmetric(horizontal: isTvOrWide ? 40 : 18, vertical: isTvOrWide ? 24 : 16),
-/*1270*/               child: Column(
-/*1271*/                 crossAxisAlignment: CrossAxisAlignment.start,
-/*1272*/                 children: [
-/*1273*/                   Container(
-/*1274*/                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-/*1275*/                     decoration: BoxDecoration(color: KiColors.surfaceTeal, borderRadius: BorderRadius.circular(6), border: Border.all(color: KiColors.goldAntique)),
-/*1276*/                     child: Text(widget.article.source, style: TextStyle(color: KiColors.goldBright, fontSize: isTvOrWide ? 15 : 13.5, fontWeight: FontWeight.w600)),
-/*1277*/                   ),
-/*1278*/                   const SizedBox(height: 14),
-/*1279*/                   Text(widget.article.headline, style: TextStyle(color: KiColors.goldSoft, fontSize: isTvOrWide ? 30 : 23, fontWeight: FontWeight.w700, height: 1.3)),
-/*1280*/                   const SizedBox(height: 16),
-/*1281*/                   Container(
-/*1282*/                     padding: const EdgeInsets.all(14),
-/*1283*/                     decoration: BoxDecoration(color: KiColors.surfaceTeal, borderRadius: BorderRadius.circular(10), border: const Border(left: BorderSide(color: KiColors.goldBright, width: 3.5))),
-/*1284*/                     child: Text(widget.article.gist, style: TextStyle(color: KiColors.tealTextSoft, fontSize: isTvOrWide ? 19 : 16, fontStyle: FontStyle.italic, height: 1.55)),
-/*1285*/                   ),
-/*1286*/                   const SizedBox(height: 22),
-/*1287*/                   SelectableText(widget.article.fullText, style: TextStyle(color: KiColors.goldSoft, fontSize: isTvOrWide ? 22 : 17.5, height: 1.72)),
-/*1288*/                   const SizedBox(height: 28),
-/*1289*/                 ],
-/*1290*/               ),
-/*1291*/             ),
-/*1292*/           ),
-/*1293*/         ),
-/*1294*/       ),
-/*1295*/       bottomNavigationBar: SafeArea(
-/*1296*/         child: Container(
-/*1297*/           margin: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-/*1298*/           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-/*1299*/           decoration: BoxDecoration(
-/*1300*/             color: KiColors.appBarTeal,
-/*1301*/             borderRadius: BorderRadius.circular(30),
-/*1302*/             border: Border.all(color: KiColors.goldBright, width: 1.5),
-/*1303*/             boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.4), blurRadius: 10, offset: const Offset(0, 3))],
-/*1304*/           ),
-/*1305*/           child: Center(
-/*1306*/             heightFactor: 1.0,
-/*1307*/             child: TextButton.icon(
-/*1308*/               style: TextButton.styleFrom(foregroundColor: KiColors.goldBright, padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8)),
-/*1309*/               onPressed: _confirmRemoveBookmark,
-/*1310*/               icon: const Icon(Icons.bookmark_remove_rounded, size: 21),
-/*1311*/               label: Text('Remove from bookmark', style: TextStyle(fontSize: isTvOrWide ? 17 : 15, fontWeight: FontWeight.w700)),
-/*1312*/             ),
-/*1313*/           ),
-/*1314*/         ),
-/*1315*/       ),
-/*1316*/     );
-/*1317*/   }
-/*1318*/ }
+  // === [20] ARTICLE READER LAYOUT: Scrollable Article ===
+  @override
+  Widget build(BuildContext context) {
+    final isTvOrWide = MediaQuery.of(context).size.width >= 840;
+    final dateTimeLine = _formatArticleDateTime(widget.article.publishedAt);
+    return Scaffold(
+      appBar: AppBar(
+        automaticallyImplyLeading: false,
+        titleSpacing: 8,
+        title: Row(
+          children: [
+            IconButton(tooltip: 'Back', icon: const Icon(Icons.arrow_back_rounded, color: KiColors.tealTextSoft), onPressed: () => Navigator.of(context).pop()),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isSpeaking ? KiColors.goldAntique : KiColors.goldBright,
+                foregroundColor: KiColors.bgDeepTeal,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+              ),
+              onPressed: _openAudioNewsPicker,
+              icon: Icon(_isSpeaking ? Icons.stop_circle_rounded : Icons.volume_up_rounded, size: 20),
+              label: Text(_isSpeaking ? 'Stop Audio' : 'Read News For Me', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
+            ),
+          ],
+        ),
+        bottom: PreferredSize(preferredSize: const Size.fromHeight(1.5), child: Container(height: 1.5, color: KiColors.goldAntique.withValues(alpha: 0.6))),
+      ),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 820),
+            child: SingleChildScrollView(
+              padding: EdgeInsets.symmetric(horizontal: isTvOrWide ? 40 : 18, vertical: isTvOrWide ? 24 : 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(color: KiColors.surfaceTeal, borderRadius: BorderRadius.circular(6), border: Border.all(color: KiColors.goldAntique)),
+                    child: Text(widget.article.source, style: TextStyle(color: KiColors.goldBright, fontSize: isTvOrWide ? 15 : 13.5, fontWeight: FontWeight.w600)),
+                  ),
+                  const SizedBox(height: 14),
+                  Text(widget.article.headline, style: TextStyle(color: KiColors.goldSoft, fontSize: isTvOrWide ? 30 : 23, fontWeight: FontWeight.w700, height: 1.3)),
+                  const SizedBox(height: 16),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(color: KiColors.surfaceTeal, borderRadius: BorderRadius.circular(10), border: const Border(left: BorderSide(color: KiColors.goldBright, width: 3.5))),
+                    child: Text(widget.article.gist, style: TextStyle(color: KiColors.tealTextSoft, fontSize: isTvOrWide ? 19 : 16, fontStyle: FontStyle.italic, height: 1.55)),
+                  ),
+                  const SizedBox(height: 22),
+                  SelectableText.rich(
+                    TextSpan(
+                      children: [
+                        if (dateTimeLine.isNotEmpty)
+                          TextSpan(
+                            text: '$dateTimeLine\n\n',
+                            style: TextStyle(color: KiColors.goldBright, fontSize: isTvOrWide ? 16 : 14, fontWeight: FontWeight.w600, height: 1.5),
+                          ),
+                        TextSpan(
+                          text: widget.article.fullText,
+                          style: TextStyle(color: KiColors.goldSoft, fontSize: isTvOrWide ? 22 : 17.5, height: 1.72),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 28),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
