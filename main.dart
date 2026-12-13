@@ -971,68 +971,108 @@ ElevatedButton(
 /*849*/ }
 
 /*851*/ // === [15] SHARED NEWS SNIPPET LIST / TV GRID (Used by Home Screen & Bookmarks) ===
-/*852*/ class NewsSnippetCollection extends StatelessWidget {
-/*853*/   final List<NewsArticle> articles;
-/*854*/   final bool isTvOrWide;
-/*855*/   final ValueChanged<NewsArticle> onOpen;
-/*856*/   final Set<String> pinnedIds;
-/*857*/   const NewsSnippetCollection({
-/*858*/     super.key,
-/*859*/     required this.articles,
-/*860*/     required this.isTvOrWide,
-/*861*/     required this.onOpen,
-/*862*/     this.pinnedIds = const {},
-/*863*/   });
-/*864*/   @override
-/*865*/   Widget build(BuildContext context) {
-/*866*/     if (isTvOrWide) {
-/*867*/       return GridView.builder(
-/*868*/         padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 22),
-/*869*/         gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 2, crossAxisSpacing: 20, mainAxisSpacing: 18, childAspectRatio: 2.05),
-/*870*/         itemCount: articles.length,
-/*871*/         itemBuilder: (_, i) => _buildSnippetCard(articles[i], true),
-/*872*/       );
-/*873*/     }
-/*874*/     return ListView.separated(
-/*875*/       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-/*876*/       itemCount: articles.length,
-/*877*/       separatorBuilder: (_, __) => const SizedBox(height: 12),
-/*878*/       itemBuilder: (_, i) => _buildSnippetCard(articles[i], false),
-/*879*/     );
-/*880*/   }
-/*881*/   Widget _buildSnippetCard(NewsArticle article, bool isTv) {
-/*882*/     final isPinned = pinnedIds.contains(article.id);
-/*883*/     return TvFocusableCard(
-/*884*/       onTap: () => onOpen(article),
-/*885*/       child: Padding(
-/*886*/         padding: EdgeInsets.all(isTv ? 20 : 16),
-/*887*/         child: Column(
-/*888*/           crossAxisAlignment: CrossAxisAlignment.start,
-/*889*/           mainAxisSize: MainAxisSize.min,
-/*890*/           children: [
-/*891*/             Text(article.headline, maxLines: isTv ? 2 : 3, overflow: TextOverflow.ellipsis, style: TextStyle(color: KiColors.goldSoft, fontSize: isTv ? 21 : 18, fontWeight: FontWeight.w700, height: 1.32)),
-/*892*/             const SizedBox(height: 8),
-/*893*/             Row(
-/*894*/               children: [
-/*895*/                 Container(
-/*896*/                   padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-/*897*/                   decoration: BoxDecoration(color: KiColors.bgDeepTeal, borderRadius: BorderRadius.circular(6), border: Border.all(color: KiColors.goldAntique, width: 1)),
-/*898*/                   child: Text(article.source, style: TextStyle(color: KiColors.goldBright, fontSize: isTv ? 13.5 : 12.5, fontWeight: FontWeight.w600)),
-/*899*/                 ),
-/*900*/                 if (isPinned) ...[
-/*901*/                   const SizedBox(width: 8),
-/*902*/                   const Icon(Icons.favorite_rounded, color: KiColors.goldBright, size: 18),
-/*903*/                 ],
-/*904*/               ],
-/*905*/             ),
-/*906*/             const SizedBox(height: 9),
-/*907*/             Text(article.gist, maxLines: isTv ? 3 : 4, overflow: TextOverflow.ellipsis, style: TextStyle(color: KiColors.tealTextSoft, fontSize: isTv ? 16 : 14.8, height: 1.5)),
-/*908*/           ],
-/*909*/         ),
-/*910*/       ),
-/*911*/     );
-/*912*/   }
-/*913*/ }
+class NewsSnippetCollection extends StatelessWidget {
+  final List<NewsArticle> articles;
+  final bool isTvOrWide;
+  final ValueChanged<NewsArticle> onOpen;
+  final Set<String> pinnedIds;
+  final ValueChanged<NewsArticle>? onTogglePin;
+  final ValueChanged<NewsArticle>? onRemoveBookmark;
+  const NewsSnippetCollection({
+    super.key,
+    required this.articles,
+    required this.isTvOrWide,
+    required this.onOpen,
+    this.pinnedIds = const {},
+    this.onTogglePin,
+    this.onRemoveBookmark,
+  });
+  @override
+  Widget build(BuildContext context) {
+    if (isTvOrWide) {
+      return GridView.builder(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 22),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 2,
+          crossAxisSpacing: 20,
+          mainAxisSpacing: 18,
+          childAspectRatio: onRemoveBookmark != null ? 1.55 : 2.05,
+        ),
+        itemCount: articles.length,
+        itemBuilder: (_, i) => _buildSnippetCard(articles[i], true),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+      itemCount: articles.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 12),
+      itemBuilder: (_, i) => _buildSnippetCard(articles[i], false),
+    );
+  }
+  Widget _buildSnippetCard(NewsArticle article, bool isTv) {
+    final isPinned = pinnedIds.contains(article.id);
+    final card = TvFocusableCard(
+      onTap: () => onOpen(article),
+      child: Padding(
+        padding: EdgeInsets.all(isTv ? 20 : 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(article.headline, maxLines: isTv ? 2 : 3, overflow: TextOverflow.ellipsis, style: TextStyle(color: KiColors.goldSoft, fontSize: isTv ? 21 : 18, fontWeight: FontWeight.w700, height: 1.32)),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Flexible(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    decoration: BoxDecoration(color: KiColors.bgDeepTeal, borderRadius: BorderRadius.circular(6), border: Border.all(color: KiColors.goldAntique, width: 1)),
+                    child: Text(article.source, overflow: TextOverflow.ellipsis, style: TextStyle(color: KiColors.goldBright, fontSize: isTv ? 13.5 : 12.5, fontWeight: FontWeight.w600)),
+                  ),
+                ),
+                if (onTogglePin != null) ...[
+                  const Spacer(),
+                  IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    tooltip: isPinned ? 'Pinned forever in Bookmark' : 'Pin forever in Bookmark',
+                    icon: Icon(isPinned ? Icons.favorite_rounded : Icons.favorite_border_rounded, color: KiColors.goldBright, size: isTv ? 26 : 22),
+                    onPressed: () => onTogglePin!(article),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 9),
+            Text(article.gist, maxLines: isTv ? 3 : 4, overflow: TextOverflow.ellipsis, style: TextStyle(color: KiColors.tealTextSoft, fontSize: isTv ? 16 : 14.8, height: 1.5)),
+          ],
+        ),
+      ),
+    );
+    if (onRemoveBookmark == null) return card;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        card,
+        const SizedBox(height: 6),
+        Align(
+          alignment: Alignment.center,
+          child: TextButton.icon(
+            style: TextButton.styleFrom(
+              foregroundColor: KiColors.goldBright,
+              backgroundColor: KiColors.appBarTeal,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24), side: const BorderSide(color: KiColors.goldAntique, width: 1.2)),
+            ),
+            onPressed: () => onRemoveBookmark!(article),
+            icon: const Icon(Icons.bookmark_remove_rounded, size: 19),
+            label: Text('Remove from bookmark', style: TextStyle(fontSize: isTv ? 15.5 : 14, fontWeight: FontWeight.w700)),
+          ),
+        ),
+      ],
+    );
+  }
+}
 
 /*915*/ // === [16] BOOKMARKS SCREEN: Offline Reading List (Same Format as Home Screen) ===
 /*916*/ class BookmarksScreen extends StatefulWidget {
