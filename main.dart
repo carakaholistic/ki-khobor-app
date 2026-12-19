@@ -1018,7 +1018,7 @@ class NewsSnippetCollection extends StatelessWidget {
   }
   Widget _buildSnippetCard(NewsArticle article, bool isTv) {
     final isPinned = pinnedIds.contains(article.id);
-    final card = TvFocusableCard(
+    return TvFocusableCard(
       onTap: () => onOpen(article),
       child: Padding(
         padding: EdgeInsets.all(isTv ? 20 : 16),
@@ -1051,32 +1051,25 @@ class NewsSnippetCollection extends StatelessWidget {
             ),
             const SizedBox(height: 9),
             Text(article.gist, maxLines: isTv ? 3 : 4, overflow: TextOverflow.ellipsis, style: TextStyle(color: KiColors.tealTextSoft, fontSize: isTv ? 16 : 14.8, height: 1.5)),
+            if (onRemoveBookmark != null) ...[
+              const SizedBox(height: 12),
+              Center(
+                child: TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: KiColors.goldBright,
+                    backgroundColor: KiColors.bgDeepTeal,
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24), side: const BorderSide(color: KiColors.goldAntique, width: 1.2)),
+                  ),
+                  onPressed: () => onRemoveBookmark!(article),
+                  icon: const Icon(Icons.bookmark_remove_rounded, size: 19),
+                  label: Text('Remove from bookmark', style: TextStyle(fontSize: isTv ? 15.5 : 14, fontWeight: FontWeight.w700)),
+                ),
+              ),
+            ],
           ],
         ),
       ),
-    );
-    if (onRemoveBookmark == null) return card;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        card,
-        const SizedBox(height: 6),
-        Align(
-          alignment: Alignment.center,
-          child: TextButton.icon(
-            style: TextButton.styleFrom(
-              foregroundColor: KiColors.goldBright,
-              backgroundColor: KiColors.appBarTeal,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24), side: const BorderSide(color: KiColors.goldAntique, width: 1.2)),
-            ),
-            onPressed: () => onRemoveBookmark!(article),
-            icon: const Icon(Icons.bookmark_remove_rounded, size: 19),
-            label: Text('Remove from bookmark', style: TextStyle(fontSize: isTv ? 15.5 : 14, fontWeight: FontWeight.w700)),
-          ),
-        ),
-      ],
     );
   }
 }
@@ -1111,20 +1104,11 @@ Future<void> _openBookmarked(NewsArticle article) async {
     await _reload();
   }
   Future<void> _toggleHeart(NewsArticle article) async {
-    final next = await BookmarkStore.togglePin(article.id);
+    await BookmarkStore.togglePin(article.id);
     await _reload();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(next ? 'Saved forever in Bookmark (Heart pinned).' : 'Unpinned — will auto-clear 24 hours after opening.'),
-          backgroundColor: KiColors.surfaceFocusTeal,
-          duration: const Duration(seconds: 2),
-        ),
-      );
-    }
   }
   Future<void> _confirmRemoveBookmark(NewsArticle article) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Remove Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
@@ -1146,13 +1130,9 @@ Future<void> _openBookmarked(NewsArticle article) async {
     if (confirmed == true) {
       await BookmarkStore.removePermanently(article.id);
       await _reload();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Article permanently removed from Bookmark.'), backgroundColor: KiColors.surfaceFocusTeal),
-        );
-      }
     }
   }
+
   @override
   Widget build(BuildContext context) {
     final isTvOrWide = MediaQuery.of(context).size.width >= 840;
@@ -1208,13 +1188,20 @@ class ArticleReaderScreen extends StatefulWidget {
 }
 class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   final FlutterTts _tts = FlutterTts();
+  bool _isPinned = false;
   bool _isSpeaking = false;
   bool _stopRequested = false;
   List _playableVoices = [];
   @override
   void initState() {
     super.initState();
+    _loadPinnedState();
     _initTts();
+  }
+  Future<void> _loadPinnedState() async {
+    final items = await BookmarkStore.loadAndPurgeExpired();
+    final pinned = items.any((b) => b.article.id == widget.article.id && b.isPinned);
+    if (mounted) setState(() => _isPinned = pinned);
   }
   @override
   void dispose() {
@@ -1448,7 +1435,39 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
     return '${dt.day.toString().padLeft(2, '0')} ${months[dt.month - 1]} ${dt.year}, $hour12:$min $amPm';
   }
 
-  // === [20] ARTICLE READER LAYOUT: Scrollable Article ===
+    // === [20] ARTICLE READER LAYOUT: Top-Right Heart, Scrollable Article & Floating Bottom Remove Tab ===
+  Future<void> _toggleHeart() async {
+    final next = await BookmarkStore.togglePin(widget.article.id);
+    if (mounted) setState(() => _isPinned = next);
+  }
+  Future<void> _confirmRemoveBookmark() async {
+    final confirmed = await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        content: const Text('Do you want to permanently remove this news article from Bookmark?', style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, height: 1.45)),
+        actions: [
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(foregroundColor: KiColors.tealTextSoft, side: const BorderSide(color: KiColors.goldAntique)),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('No', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Yes', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      _stopRequested = true;
+      await _tts.stop();
+      await BookmarkStore.removePermanently(widget.article.id);
+      if (!mounted) return;
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    }
+  }
   @override
   Widget build(BuildContext context) {
     final isTvOrWide = MediaQuery.of(context).size.width >= 840;
@@ -1473,6 +1492,14 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
             ),
           ],
         ),
+        actions: [
+          IconButton(
+            tooltip: _isPinned ? 'Pinned forever in Bookmark' : 'Pin forever in Bookmark',
+            icon: Icon(_isPinned ? Icons.favorite_rounded : Icons.favorite_border_rounded, color: KiColors.goldBright, size: 28),
+            onPressed: _toggleHeart,
+          ),
+          const SizedBox(width: 8),
+        ],
         bottom: PreferredSize(preferredSize: const Size.fromHeight(1.5), child: Container(height: 1.5, color: KiColors.goldAntique.withValues(alpha: 0.6))),
       ),
       body: SafeArea(
@@ -1516,6 +1543,27 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
                   const SizedBox(height: 28),
                 ],
               ),
+            ),
+          ),
+        ),
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Container(
+          margin: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: KiColors.appBarTeal,
+            borderRadius: BorderRadius.circular(30),
+            border: Border.all(color: KiColors.goldBright, width: 1.5),
+            boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.4), blurRadius: 10, offset: const Offset(0, 3))],
+          ),
+          child: Center(
+            heightFactor: 1.0,
+            child: TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: KiColors.goldBright, padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8)),
+              onPressed: _confirmRemoveBookmark,
+              icon: const Icon(Icons.bookmark_remove_rounded, size: 21),
+              label: Text('Remove from bookmark', style: TextStyle(fontSize: isTvOrWide ? 17 : 15, fontWeight: FontWeight.w700)),
             ),
           ),
         ),
