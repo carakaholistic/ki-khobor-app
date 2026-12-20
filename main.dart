@@ -1359,6 +1359,9 @@ class ArticleReaderScreen extends StatefulWidget {
 }
 class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   final FlutterTts _tts = FlutterTts();
+  final ScrollController _scrollController = ScrollController();
+  late NewsArticle _currentArticle;
+  late int _currentIndex;
   bool _isPinned = false;
   bool _isSpeaking = false;
   bool _stopRequested = false;
@@ -1368,95 +1371,92 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   @override
   void initState() {
     super.initState();
-    _resolvedGist = widget.article.gist;
-    _resolvedFullText = widget.article.fullText;
+    _currentArticle = widget.article;
+    _currentIndex = widget.currentIndex;
+    _resolvedGist = _currentArticle.gist;
+    _resolvedFullText = _currentArticle.fullText;
     _loadPinnedState();
     _ensureFullArticleBody();
     _initTts();
   }
   Future<void> _ensureFullArticleBody() async {
+    final targetArticle = _currentArticle;
     final current = _resolvedFullText.trim();
-    final needsFetch = current.length < 240 || current.toLowerCase() == widget.article.headline.trim().toLowerCase();
-    if (!needsFetch || widget.article.canonicalUrl.isEmpty) return;
-    final fetched = await CustomPortalStore.extractArticleBodyFromUrl(widget.article.canonicalUrl);
-    if (fetched.length > current.length && mounted) {
-      final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('${widget.article.headline} $fetched');
-      final newGist = CustomPortalStore.buildCleanGist(fetched, widget.article.headline, isBn);
+    final needsFetch = current.length < 240 || current.toLowerCase() == targetArticle.headline.trim().toLowerCase();
+    if (!needsFetch || targetArticle.canonicalUrl.isEmpty) return;
+    final fetched = await CustomPortalStore.extractArticleBodyFromUrl(targetArticle.canonicalUrl);
+    if (fetched.length > current.length && mounted && _currentArticle.id == targetArticle.id) {
+      final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('${targetArticle.headline} $fetched');
+      final newGist = CustomPortalStore.buildCleanGist(fetched, targetArticle.headline, isBn);
       setState(() {
         _resolvedFullText = fetched;
         _resolvedGist = newGist;
       });
       await BookmarkStore.autoSaveOnOpen(
         NewsArticle(
-          id: widget.article.id,
-          headline: widget.article.headline,
-          source: widget.article.source,
+          id: targetArticle.id,
+          headline: targetArticle.headline,
+          source: targetArticle.source,
           lang: isBn ? 'bn' : 'en',
-          publishedAt: widget.article.publishedAt,
+          publishedAt: targetArticle.publishedAt,
           gist: newGist,
           fullText: fetched,
-          canonicalUrl: widget.article.canonicalUrl,
+          canonicalUrl: targetArticle.canonicalUrl,
         ),
       );
     }
   }
   Future<void> _loadPinnedState() async {
     final items = await BookmarkStore.loadAndPurgeExpired();
-    final pinned = items.any((b) => b.article.id == widget.article.id && b.isPinned);
+    final pinned = items.any((b) => b.article.id == _currentArticle.id && b.isPinned);
     if (mounted) setState(() => _isPinned = pinned);
   }
   @override
   void dispose() {
     _stopRequested = true;
     _tts.stop();
+    _scrollController.dispose();
     super.dispose();
   }
 
   // === [18] AUDIO NEWS (TTS): Natural Indian Voices (bn-IN / en-IN), Active Filter & Chunked Playback ===
-    String _detectVoiceGender(Map? voice) {
+  String _detectVoiceGender(Map? voice) {
     if (voice == null) return '';
     final text = '${voice['name'] ?? ''} ${voice['label'] ?? ''}'.toLowerCase();
-    if (text.contains('female') || text.contains('-f-') || text.contains('sfg') || text.contains('ind-f')) return 'female';
-    if (text.contains('male') || text.contains('-m-') || text.contains('ind-m')) return 'male';
+    if (text.contains('female') || text.contains('-f-') || text.contains('sfg') || text.contains('ind-f') || text.contains('bnf') || text.contains('woman')) return 'female';
+    if (text.contains('male') || text.contains('-m-') || text.contains('ind-m') || text.contains('bnm') || text.contains('man')) return 'male';
     return '';
+  }
+  Map<String, String> _pickVoiceForNextArticle(Map<String, String>? prevVoice, List<Map<String, String>> voices) {
+    final prevName = (prevVoice?['name'] ?? '').trim();
+    final prevLoc = (prevVoice?['locale'] ?? '').toLowerCase();
+    final matchesLang = prevVoice != null &&
+        ((_currentArticle.lang == 'bn' && prevLoc.startsWith('bn')) ||
+            (_currentArticle.lang != 'bn' && prevLoc.startsWith('en')));
+    if (matchesLang && prevName.isNotEmpty) {
+      for (final v in voices) {
+        if ((v['name'] ?? '').trim() == prevName) return v;
+      }
+    }
+    if (matchesLang && prevVoice != null) return prevVoice;
+    if (voices.isNotEmpty) {
+      final prevGender = _detectVoiceGender(prevVoice);
+      if (prevGender.isNotEmpty) {
+        for (final v in voices) {
+          if (_detectVoiceGender(v) == prevGender) return v;
+        }
+      }
+      return voices.first;
+    }
+    return {'name': '', 'locale': _currentArticle.lang == 'bn' ? 'bn-IN' : 'en-IN'};
   }
   Future<void> _initTts() async {
     await _tts.awaitSpeakCompletion(true);
     await _tts.setVolume(1.0);
-    await _tts.setSpeechRate(widget.article.lang == 'bn' ? 0.45 : 0.48);
+    await _tts.setSpeechRate(_currentArticle.lang == 'bn' ? 0.45 : 0.48);
     final voices = await _refreshPlayableVoices();
     if (widget.autoStartAudio && mounted && !_stopRequested) {
-      final preferred = widget.autoVoice;
-      final preferredName = (preferred?['name'] ?? '').trim();
-      final preferredLoc = (preferred?['locale'] ?? '').toLowerCase();
-      final matchesLang = preferred != null &&
-          ((widget.article.lang == 'bn' && preferredLoc.startsWith('bn')) ||
-              (widget.article.lang != 'bn' && preferredLoc.startsWith('en')));
-      Map<String, String>? chosen;
-      if (matchesLang && preferredName.isNotEmpty) {
-        for (final v in voices) {
-          if ((v['name'] ?? '').trim() == preferredName) {
-            chosen = v;
-            break;
-          }
-        }
-      }
-      if (chosen == null && matchesLang && preferred != null) {
-        chosen = preferred;
-      }
-      if (chosen == null && voices.isNotEmpty) {
-        final prevGender = _detectVoiceGender(preferred);
-        if (prevGender.isNotEmpty) {
-          for (final v in voices) {
-            if (_detectVoiceGender(v) == prevGender) {
-              chosen = v;
-              break;
-            }
-          }
-        }
-        chosen ??= voices.first;
-      }
-      chosen ??= {'name': '', 'locale': widget.article.lang == 'bn' ? 'bn-IN' : 'en-IN'};
+      final chosen = _pickVoiceForNextArticle(widget.autoVoice, voices);
       await _speakArticleInChunks(chosen);
     }
   }
@@ -1470,7 +1470,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     return score;
   }
   Future<List<Map<String, String>>> _refreshPlayableVoices() async {
-    final targetLang = widget.article.lang == 'bn' ? 'bn' : 'en';
+    final targetLang = _currentArticle.lang == 'bn' ? 'bn' : 'en';
     final verified = <Map<String, String>>[];
     try {
       final rawVoices = await _tts.getVoices;
@@ -1521,7 +1521,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   }
   String _formatVoiceLabel(String rawName, String locale, int index) {
     final low = rawName.toLowerCase();
-    final gender = (low.contains('female') || low.contains('-f-') || low.contains('sfg') || low.contains('ind-f')) ? 'Female' : ((low.contains('male') || low.contains('-m-') || low.contains('ind-m')) ? 'Male' : 'Natural Voice $index');
+    final gender = (low.contains('female') || low.contains('-f-') || low.contains('sfg') || low.contains('ind-f') || low.contains('bnf')) ? 'Female' : ((low.contains('male') || low.contains('-m-') || low.contains('ind-m') || low.contains('bnm')) ? 'Male' : 'Natural Voice $index');
     final langTag = locale.toLowerCase().startsWith('bn') ? 'Bengali (India)' : 'Indian English';
     return '$langTag — $gender ($rawName)';
   }
@@ -1599,59 +1599,65 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     if (buf.isNotEmpty) chunks.add(buf.toString().trim());
     return chunks;
   }
-Future<void> _speakArticleInChunks(Map<String, String> voice) async {
+  Future<void> _speakArticleInChunks(Map<String, String> initialVoice) async {
     _stopRequested = false;
     await _tts.stop();
-    final locale = voice['locale'] ?? (widget.article.lang == 'bn' ? 'bn-IN' : 'en-IN');
-    await _tts.setLanguage(locale);
-    if ((voice['name'] ?? '').isNotEmpty) {
-      await _tts.setVoice({'name': voice['name']!, 'locale': locale});
-    }
-    await _tts.setSpeechRate(widget.article.lang == 'bn' ? 0.45 : 0.48);
-    await _tts.setPitch(1.0);
-    final chunks = _splitIntoSpeakableChunks('${widget.article.headline}। ${_resolvedFullText}');
     if (mounted) setState(() => _isSpeaking = true);
-    var completedAll = true;
-    for (final chunk in chunks) {
-      if (_stopRequested || !mounted) {
-        completedAll = false;
-        break;
+    var activeVoice = initialVoice;
+    while (mounted && !_stopRequested) {
+      final locale = activeVoice['locale'] ?? (_currentArticle.lang == 'bn' ? 'bn-IN' : 'en-IN');
+      await _tts.setLanguage(locale);
+      if ((activeVoice['name'] ?? '').isNotEmpty) {
+        await _tts.setVoice({'name': activeVoice['name']!, 'locale': locale});
       }
-      final result = await _tts.speak(chunk);
-      if (result != 1 && !kIsWeb) {
-        completedAll = false;
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Selected voice could not play. Tap Refresh inside Audio News to pick another active voice.'), backgroundColor: KiColors.surfaceFocusTeal),
-          );
+      await _tts.setSpeechRate(_currentArticle.lang == 'bn' ? 0.45 : 0.48);
+      await _tts.setPitch(1.0);
+      final chunks = _splitIntoSpeakableChunks('${_currentArticle.headline}। $_resolvedFullText');
+      var completedAll = true;
+      for (final chunk in chunks) {
+        if (_stopRequested || !mounted) {
+          completedAll = false;
+          break;
         }
+        final result = await _tts.speak(chunk);
+        if (result != 1 && !kIsWeb) {
+          completedAll = false;
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Selected voice could not play. Tap Refresh inside Audio News to pick another active voice.'), backgroundColor: KiColors.surfaceFocusTeal),
+            );
+          }
+          break;
+        }
+      }
+      if (!completedAll || _stopRequested || !mounted) break;
+      final nextIndex = _currentIndex - 1;
+      if (widget.openedFromBookmarks || nextIndex < 0 || nextIndex >= widget.homeArticles.length) {
         break;
       }
-    }
-    final nextIndex = widget.currentIndex - 1;
-    if (completedAll && !_stopRequested && mounted && !widget.openedFromBookmarks && nextIndex >= 0 && nextIndex < widget.homeArticles.length) {
-           for (var tick = 0; tick < 20; tick++) {
+      for (var tick = 0; tick < 20; tick++) {
         if (_stopRequested || !mounted) break;
         await Future<void>.delayed(const Duration(milliseconds: 250));
       }
-      if (!_stopRequested && mounted) {
-        final nextArticle = widget.homeArticles[nextIndex];
-        await BookmarkStore.autoSaveOnOpen(nextArticle);
-        if (!mounted || _stopRequested) return;
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(
-            builder: (_) => ArticleReaderScreen(
-              article: nextArticle,
-              openedFromBookmarks: false,
-              homeArticles: widget.homeArticles,
-              currentIndex: nextIndex,
-              autoStartAudio: true,
-              autoVoice: voice,
-            ),
-          ),
-        );
-        return;
+      if (_stopRequested || !mounted) break;
+      final nextArticle = widget.homeArticles[nextIndex];
+      await BookmarkStore.autoSaveOnOpen(nextArticle);
+      if (_stopRequested || !mounted) break;
+      setState(() {
+        _currentArticle = nextArticle;
+        _currentIndex = nextIndex;
+        _resolvedGist = nextArticle.gist;
+        _resolvedFullText = nextArticle.fullText;
+      });
+      if (_scrollController.hasClients) {
+        _scrollController.jumpTo(0);
       }
+      unawaited(_loadPinnedState());
+      await _ensureFullArticleBody();
+      if (_stopRequested || !mounted) break;
+      final nextVoices = await _refreshPlayableVoices();
+      if (_stopRequested || !mounted) break;
+      activeVoice = _pickVoiceForNextArticle(activeVoice, nextVoices);
     }
     if (mounted) setState(() => _isSpeaking = false);
   }
@@ -1669,9 +1675,9 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
     return '${dt.day.toString().padLeft(2, '0')} ${months[dt.month - 1]} ${dt.year}, $hour12:$min $amPm';
   }
 
-    // === [20] ARTICLE READER LAYOUT: Top-Right Heart, Scrollable Article & Floating Bottom Remove Tab ===
+  // === [20] ARTICLE READER LAYOUT: Top-Right Heart, Scrollable Article & Floating Bottom Remove Tab ===
   Future<void> _toggleHeart() async {
-    final next = await BookmarkStore.togglePin(widget.article.id);
+    final next = await BookmarkStore.togglePin(_currentArticle.id);
     if (mounted) setState(() => _isPinned = next);
   }
   Future<void> _confirmRemoveBookmark() async {
@@ -1697,7 +1703,7 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
     if (confirmed == true) {
       _stopRequested = true;
       await _tts.stop();
-      await BookmarkStore.removePermanently(widget.article.id);
+      await BookmarkStore.removePermanently(_currentArticle.id);
       if (!mounted) return;
       Navigator.of(context).popUntil((route) => route.isFirst);
     }
@@ -1705,7 +1711,7 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
   @override
   Widget build(BuildContext context) {
     final isTvOrWide = MediaQuery.of(context).size.width >= 840;
-    final dateTimeLine = _formatArticleDateTime(widget.article.publishedAt);
+    final dateTimeLine = _formatArticleDateTime(_currentArticle.publishedAt);
     return Scaffold(
       appBar: AppBar(
         automaticallyImplyLeading: false,
@@ -1741,6 +1747,7 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 820),
             child: SingleChildScrollView(
+              controller: _scrollController,
               padding: EdgeInsets.symmetric(horizontal: isTvOrWide ? 40 : 18, vertical: isTvOrWide ? 24 : 16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1748,10 +1755,10 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                     decoration: BoxDecoration(color: KiColors.surfaceTeal, borderRadius: BorderRadius.circular(6), border: Border.all(color: KiColors.goldAntique)),
-                    child: Text(widget.article.source, style: TextStyle(color: KiColors.goldBright, fontSize: isTvOrWide ? 15 : 13.5, fontWeight: FontWeight.w600)),
+                    child: Text(_currentArticle.source, style: TextStyle(color: KiColors.goldBright, fontSize: isTvOrWide ? 15 : 13.5, fontWeight: FontWeight.w600)),
                   ),
                   const SizedBox(height: 14),
-                  Text(widget.article.headline, style: TextStyle(color: KiColors.goldSoft, fontSize: isTvOrWide ? 30 : 23, fontWeight: FontWeight.w700, height: 1.3)),
+                  Text(_currentArticle.headline, style: TextStyle(color: KiColors.goldSoft, fontSize: isTvOrWide ? 30 : 23, fontWeight: FontWeight.w700, height: 1.3)),
                   const SizedBox(height: 16),
                   Container(
                     padding: const EdgeInsets.all(14),
