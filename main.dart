@@ -304,16 +304,27 @@ static Future<String?> addPortalUrl(String rawInput) async {
     } catch (_) {}
   }
   static Future<String?> _fetchTextWithCorsFallback(String url) async {
+    final headers = kIsWeb
+        ? const <String, String>{}
+        : const <String, String>{
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-IN,en;q=0.9,bn;q=0.8',
+          };
     final candidates = kIsWeb
         ? <String>[
             'https://api.allorigins.win/raw?url=${Uri.encodeComponent(url)}',
             'https://corsproxy.io/?${Uri.encodeComponent(url)}',
             url,
           ]
-        : <String>[url];
+        : <String>[
+            url,
+            'https://api.allorigins.win/raw?url=${Uri.encodeComponent(url)}',
+          ];
     for (final target in candidates) {
       try {
-        final resp = await http.get(Uri.parse(target)).timeout(const Duration(seconds: 7));
+        final useHeaders = target == url ? headers : const <String, String>{};
+        final resp = await http.get(Uri.parse(target), headers: useHeaders).timeout(const Duration(seconds: 9));
         if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
           return utf8.decode(resp.bodyBytes, allowMalformed: true);
         }
@@ -321,10 +332,32 @@ static Future<String?> addPortalUrl(String rawInput) async {
     }
     return null;
   }
-    static Future<List<NewsArticle>> fetchArticlesFromCustomPortals() async {
+  static Future<List<NewsArticle>> fetchArticlesFromCustomPortals() async {
     final portals = await loadPortals();
+    final upgradedPortals = <String>[];
+    var portalsChanged = false;
+    for (final p in portals) {
+      final gSite = RegExp(r'news\.google\.com/rss/search\?q=site:([a-zA-Z0-9.-]+)').firstMatch(p);
+      if (gSite != null) {
+        final directFeeds = await _discoverAllSectionFeeds('https://${gSite.group(1)!}');
+        final realDirect = directFeeds.where((u) => !u.contains('news.google.com')).toList();
+        if (realDirect.isNotEmpty) {
+          for (final rf in realDirect) {
+            if (!upgradedPortals.contains(rf)) upgradedPortals.add(rf);
+          }
+          portalsChanged = true;
+          continue;
+        }
+      }
+      if (!upgradedPortals.contains(p)) upgradedPortals.add(p);
+    }
+    if (portalsChanged) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(kCustomPortalsKey, upgradedPortals);
+    }
+
     final collected = <NewsArticle>[];
-    for (final portalUrl in portals) {
+    for (final portalUrl in upgradedPortals) {
       if (isBlockedHost(portalUrl)) continue;
       try {
         var body = await _fetchTextWithCorsFallback(portalUrl);
@@ -368,19 +401,19 @@ static Future<String?> addPortalUrl(String rawInput) async {
           if (rawDesc.isEmpty) rawDesc = _extractTag(block, 'description');
           if (rawDesc.isEmpty) rawDesc = _extractTag(block, 'summary');
           var desc = _stripHtml(rawDesc);
-          if (desc.toLowerCase() == title.toLowerCase() || desc.startsWith('http')) {
+          if (desc.toLowerCase() == title.toLowerCase() || desc.toLowerCase() == '$title $sourceName'.toLowerCase() || desc.startsWith('http')) {
             desc = '';
           }
           var fullBody = desc;
-          if (fullBody.length < 180) {
-            final fetchedBody = await _extractArticleBodyFromUrl(link);
+          if (fullBody.length < 240) {
+            final fetchedBody = await extractArticleBodyFromUrl(link);
             if (fetchedBody.length > fullBody.length) {
               fullBody = fetchedBody;
             }
           }
           if (fullBody.isEmpty) fullBody = title;
-          final gistText = _buildCleanGist(fullBody, title);
           final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('$title $fullBody');
+          final gistText = buildCleanGist(fullBody, title, isBn);
           final article = NewsArticle(
             id: 'custom_${link.hashCode.abs()}',
             headline: title,
@@ -400,29 +433,103 @@ static Future<String?> addPortalUrl(String rawInput) async {
     }
     return collected;
   }
-  static Future<String> _extractArticleBodyFromUrl(String url) async {
-    final html = await _fetchTextWithCorsFallback(url);
-    if (html == null || html.isEmpty) return '';
-    final cleanedHtml = html
-        .replaceAll(RegExp(r'<(script|style|noscript|header|footer|nav|aside)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false), ' ');
-    final paragraphs = <String>[];
-    final seen = <String>{};
-    for (final m in RegExp(r'<p\b[^>]*>([\s\S]*?)</p>', caseSensitive: false).allMatches(cleanedHtml)) {
-      final p = _stripHtml(m.group(1) ?? '');
-      final low = p.toLowerCase();
-      if (p.length < 45) continue;
-      if (low.contains('cookie') || low.contains('all rights reserved') || low.contains('subscribe') || low.contains('sign in')) continue;
-      if (seen.add(p)) paragraphs.add(p);
-      if (paragraphs.length >= 15) break;
+  static Future<String> extractArticleBodyFromUrl(String url) async {
+    final isGoogleNews = url.toLowerCase().contains('news.google.com');
+    if (!isGoogleNews) {
+      final html = await _fetchTextWithCorsFallback(url);
+      if (html != null && html.isNotEmpty) {
+        final ldBody = _extractJsonLdArticleBody(html);
+        if (ldBody.length >= 160) return ldBody;
+
+        final articleTag = RegExp(r'<article\b[^>]*>([\s\S]*?)</article>', caseSensitive: false).firstMatch(html)?.group(1) ?? html;
+        final cleanedHtml = articleTag
+            .replaceAll(RegExp(r'<(script|style|noscript|header|footer|nav|aside|form)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false), ' ');
+        final paragraphs = <String>[];
+        final seen = <String>{};
+        for (final m in RegExp(r'<p\b[^>]*>([\s\S]*?)</p>', caseSensitive: false).allMatches(cleanedHtml)) {
+          final p = _stripHtml(m.group(1) ?? '');
+          final low = p.toLowerCase();
+          if (p.length < 40) continue;
+          if (low.contains('cookie') || low.contains('all rights reserved') || low.contains('subscribe') || low.contains('sign in') || low.contains('privacy policy')) continue;
+          if (seen.add(p)) paragraphs.add(p);
+          if (paragraphs.length >= 18) break;
+        }
+        if (paragraphs.isNotEmpty && paragraphs.join('\n\n').length >= 160) {
+          return paragraphs.join('\n\n');
+        }
+      }
     }
-    if (paragraphs.isNotEmpty) return paragraphs.join('\n\n');
-    final metaMatch = RegExp(r'''<meta[^>]+(?:name=["']description["']|property=["']og:description["'])[^>]+content=["']([^"']+)["']''', caseSensitive: false).firstMatch(html);
-    if (metaMatch != null) return _stripHtml(metaMatch.group(1) ?? '');
+
+    // Fallback for Google News JS redirects & JS-heavy/Cloudflare news portals
+    final readerText = await _fetchViaReaderProxy(url);
+    if (readerText.length >= 120) return readerText;
     return '';
   }
-  static String _buildCleanGist(String body, String headline) {
+  static String _extractJsonLdArticleBody(String html) {
+    for (final m in RegExp(r'''<script[^>]+type=["']application/ld\+json["'][^>]*>([\s\S]*?)</script>''', caseSensitive: false).allMatches(html)) {
+      try {
+        final decoded = jsonDecode((m.group(1) ?? '').trim());
+        final found = _findArticleBodyInJson(decoded);
+        if (found.length >= 160) return found;
+      } catch (_) {}
+    }
+    return '';
+  }
+  static String _findArticleBodyInJson(dynamic node) {
+    if (node is Map) {
+      final body = node['articleBody'];
+      if (body is String && body.trim().length >= 160) {
+        return _stripHtml(body);
+      }
+      for (final val in node.values) {
+        final nested = _findArticleBodyInJson(val);
+        if (nested.length >= 160) return nested;
+      }
+    } else if (node is List) {
+      for (final item in node) {
+        final nested = _findArticleBodyInJson(item);
+        if (nested.length >= 160) return nested;
+      }
+    }
+    return '';
+  }
+  static Future<String> _fetchViaReaderProxy(String url) async {
+    try {
+      final resp = await http.get(
+        Uri.parse('https://r.jina.ai/$url'),
+        headers: const {'Accept': 'text/plain'},
+      ).timeout(const Duration(seconds: 12));
+      if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) return '';
+      final raw = utf8.decode(resp.bodyBytes, allowMalformed: true);
+      final marker = raw.indexOf('Markdown Content:');
+      final content = marker != -1 ? raw.substring(marker + 17) : raw;
+      final lines = <String>[];
+      final seen = <String>{};
+      for (final rawLine in content.split('\n')) {
+        var line = rawLine.trim();
+        if (line.isEmpty || line.startsWith('![') || line.startsWith('#') || line.startsWith('* ') || line.startsWith('- ') || line.startsWith('Title:') || line.startsWith('URL Source:') || line.startsWith('Published Time:')) continue;
+        line = line.replaceAllMapped(RegExp(r'\[([^\]]+)\]\([^\)]+\)'), (m) => m.group(1) ?? '');
+        line = _stripHtml(line);
+        final low = line.toLowerCase();
+        if (line.length < 45) continue;
+        if (low.contains('cookie') || low.contains('subscribe') || low.contains('all rights reserved') || low.contains('sign in') || low.contains('privacy policy') || low.contains('advertisement')) continue;
+        if (seen.add(line)) lines.add(line);
+        if (lines.length >= 18) break;
+      }
+      return lines.join('\n\n');
+    } catch (_) {
+      return '';
+    }
+  }
+  static String buildCleanGist(String body, String headline, bool isBn) {
     final flat = body.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (flat.isEmpty) return headline;
+    final splitter = isBn ? RegExp(r'(?<=।)\s+') : RegExp(r'(?<=[.!?])\s+');
+    final sentences = flat.split(splitter).map((s) => s.trim()).where((s) => s.length > 20).toList();
+    if (sentences.isNotEmpty) {
+      final summary = sentences.take(2).join(' ');
+      return summary.length > 260 ? '${summary.substring(0, 257)}...' : summary;
+    }
     return flat.length > 220 ? '${flat.substring(0, 217)}...' : flat;
   }
   static String _extractTag(String xml, String tag) {
@@ -1256,11 +1363,42 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   bool _isSpeaking = false;
   bool _stopRequested = false;
   List _playableVoices = [];
+  late String _resolvedGist;
+  late String _resolvedFullText;
   @override
   void initState() {
     super.initState();
+    _resolvedGist = widget.article.gist;
+    _resolvedFullText = widget.article.fullText;
     _loadPinnedState();
+    _ensureFullArticleBody();
     _initTts();
+  }
+  Future<void> _ensureFullArticleBody() async {
+    final current = _resolvedFullText.trim();
+    final needsFetch = current.length < 240 || current.toLowerCase() == widget.article.headline.trim().toLowerCase();
+    if (!needsFetch || widget.article.canonicalUrl.isEmpty) return;
+    final fetched = await CustomPortalStore.extractArticleBodyFromUrl(widget.article.canonicalUrl);
+    if (fetched.length > current.length && mounted) {
+      final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('${widget.article.headline} $fetched');
+      final newGist = CustomPortalStore.buildCleanGist(fetched, widget.article.headline, isBn);
+      setState(() {
+        _resolvedFullText = fetched;
+        _resolvedGist = newGist;
+      });
+      await BookmarkStore.autoSaveOnOpen(
+        NewsArticle(
+          id: widget.article.id,
+          headline: widget.article.headline,
+          source: widget.article.source,
+          lang: isBn ? 'bn' : 'en',
+          publishedAt: widget.article.publishedAt,
+          gist: newGist,
+          fullText: fetched,
+          canonicalUrl: widget.article.canonicalUrl,
+        ),
+      );
+    }
   }
   Future<void> _loadPinnedState() async {
     final items = await BookmarkStore.loadAndPurgeExpired();
@@ -1471,7 +1609,7 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
     }
     await _tts.setSpeechRate(widget.article.lang == 'bn' ? 0.45 : 0.48);
     await _tts.setPitch(1.0);
-    final chunks = _splitIntoSpeakableChunks('${widget.article.headline}। ${widget.article.fullText}');
+    final chunks = _splitIntoSpeakableChunks('${widget.article.headline}। ${_resolvedFullText}');
     if (mounted) setState(() => _isSpeaking = true);
     var completedAll = true;
     for (final chunk in chunks) {
@@ -1618,7 +1756,7 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
                   Container(
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(color: KiColors.surfaceTeal, borderRadius: BorderRadius.circular(10), border: const Border(left: BorderSide(color: KiColors.goldBright, width: 3.5))),
-                    child: Text(widget.article.gist, style: TextStyle(color: KiColors.tealTextSoft, fontSize: isTvOrWide ? 19 : 16, fontStyle: FontStyle.italic, height: 1.55)),
+                    child: Text(_resolvedGist, style: TextStyle(color: KiColors.tealTextSoft, fontSize: isTvOrWide ? 19 : 16, fontStyle: FontStyle.italic, height: 1.55)),
                   ),
                   const SizedBox(height: 22),
                   SelectableText.rich(
@@ -1630,7 +1768,7 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
                             style: TextStyle(color: KiColors.goldBright, fontSize: isTvOrWide ? 16 : 14, fontWeight: FontWeight.w600, height: 1.5),
                           ),
                         TextSpan(
-                          text: widget.article.fullText,
+                          text: _resolvedFullText,
                           style: TextStyle(color: KiColors.goldSoft, fontSize: isTvOrWide ? 22 : 17.5, height: 1.72),
                         ),
                       ],
