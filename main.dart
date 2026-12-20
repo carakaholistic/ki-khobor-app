@@ -321,7 +321,7 @@ static Future<String?> addPortalUrl(String rawInput) async {
     }
     return null;
   }
-  static Future<List<NewsArticle>> fetchArticlesFromCustomPortals() async {
+    static Future<List<NewsArticle>> fetchArticlesFromCustomPortals() async {
     final portals = await loadPortals();
     final collected = <NewsArticle>[];
     for (final portalUrl in portals) {
@@ -336,28 +336,59 @@ static Future<String?> addPortalUrl(String rawInput) async {
             body = await _fetchTextWithCorsFallback(rssUrl) ?? body;
           }
         }
-        final sourceName = Uri.parse(portalUrl).host.replaceFirst('www.', '');
+        final fallbackHost = Uri.parse(portalUrl).host.replaceFirst('www.', '');
         final items = RegExp(r'<(?:item|entry)\b[^>]*>([\s\S]*?)</(?:item|entry)>', caseSensitive: false).allMatches(body);
         var count = 0;
         for (final m in items) {
-          if (count >= 10) break;
+          if (count >= 8) break;
           final block = m.group(1) ?? '';
-          final title = _stripHtml(_extractTag(block, 'title'));
+          var title = _stripHtml(_extractTag(block, 'title'));
           final link = _extractLink(block);
-          final desc = _stripHtml(_extractTag(block, 'content:encoded').isNotEmpty ? _extractTag(block, 'content:encoded') : _extractTag(block, 'description'));
-          final pubRaw = _extractTag(block, 'pubDate').isNotEmpty ? _extractTag(block, 'pubDate') : _extractTag(block, 'updated');
           if (title.isEmpty || link.isEmpty || isBlockedHost(link)) continue;
+          final pubRaw = _extractTag(block, 'pubDate').isNotEmpty ? _extractTag(block, 'pubDate') : _extractTag(block, 'updated');
           final pubIso = _parseToIso(pubRaw);
-          final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('$title $desc');
-          final cleanBody = desc.length >= 40 ? desc : title;
+
+          // Extract real newspaper/source name instead of news.google.com
+          var sourceName = _stripHtml(_extractTag(block, 'source'));
+          final dashIdx = title.lastIndexOf(' - ');
+          if (dashIdx > 15 && dashIdx < title.length - 3) {
+            final trailingSource = title.substring(dashIdx + 3).trim();
+            if (sourceName.isEmpty) sourceName = trailingSource;
+            if (trailingSource.toLowerCase() == sourceName.toLowerCase()) {
+              title = title.substring(0, dashIdx).trim();
+            }
+          }
+          if (sourceName.isEmpty) {
+            final siteMatch = RegExp(r'site:([a-zA-Z0-9.-]+)').firstMatch(portalUrl);
+            sourceName = siteMatch != null ? siteMatch.group(1)!.replaceFirst('www.', '') : fallbackHost;
+          }
+
+          // Extract real article body & content gist (never raw links)
+          var rawDesc = _extractTag(block, 'content:encoded');
+          if (rawDesc.isEmpty) rawDesc = _extractTag(block, 'description');
+          if (rawDesc.isEmpty) rawDesc = _extractTag(block, 'summary');
+          var desc = _stripHtml(rawDesc);
+          if (desc.toLowerCase() == title.toLowerCase() || desc.startsWith('http')) {
+            desc = '';
+          }
+          var fullBody = desc;
+          if (fullBody.length < 180) {
+            final fetchedBody = await _extractArticleBodyFromUrl(link);
+            if (fetchedBody.length > fullBody.length) {
+              fullBody = fetchedBody;
+            }
+          }
+          if (fullBody.isEmpty) fullBody = title;
+          final gistText = _buildCleanGist(fullBody, title);
+          final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('$title $fullBody');
           final article = NewsArticle(
             id: 'custom_${link.hashCode.abs()}',
             headline: title,
             source: sourceName,
             lang: isBn ? 'bn' : 'en',
             publishedAt: pubIso,
-            gist: cleanBody.length > 220 ? '${cleanBody.substring(0, 217)}...' : cleanBody,
-            fullText: cleanBody,
+            gist: gistText,
+            fullText: fullBody,
             canonicalUrl: link,
           );
           if (article.isWithin36Hours()) {
@@ -368,6 +399,31 @@ static Future<String?> addPortalUrl(String rawInput) async {
       } catch (_) {}
     }
     return collected;
+  }
+  static Future<String> _extractArticleBodyFromUrl(String url) async {
+    final html = await _fetchTextWithCorsFallback(url);
+    if (html == null || html.isEmpty) return '';
+    final cleanedHtml = html
+        .replaceAll(RegExp(r'<(script|style|noscript|header|footer|nav|aside)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false), ' ');
+    final paragraphs = <String>[];
+    final seen = <String>{};
+    for (final m in RegExp(r'<p\b[^>]*>([\s\S]*?)</p>', caseSensitive: false).allMatches(cleanedHtml)) {
+      final p = _stripHtml(m.group(1) ?? '');
+      final low = p.toLowerCase();
+      if (p.length < 45) continue;
+      if (low.contains('cookie') || low.contains('all rights reserved') || low.contains('subscribe') || low.contains('sign in')) continue;
+      if (seen.add(p)) paragraphs.add(p);
+      if (paragraphs.length >= 15) break;
+    }
+    if (paragraphs.isNotEmpty) return paragraphs.join('\n\n');
+    final metaMatch = RegExp(r'''<meta[^>]+(?:name=["']description["']|property=["']og:description["'])[^>]+content=["']([^"']+)["']''', caseSensitive: false).firstMatch(html);
+    if (metaMatch != null) return _stripHtml(metaMatch.group(1) ?? '');
+    return '';
+  }
+  static String _buildCleanGist(String body, String headline) {
+    final flat = body.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (flat.isEmpty) return headline;
+    return flat.length > 220 ? '${flat.substring(0, 217)}...' : flat;
   }
   static String _extractTag(String xml, String tag) {
     final m = RegExp('<$tag\\b[^>]*>([\\s\\S]*?)</$tag>', caseSensitive: false).firstMatch(xml);
@@ -380,12 +436,20 @@ static Future<String?> addPortalUrl(String rawInput) async {
     return (attr?.group(1) ?? '').trim();
   }
   static String _stripHtml(String input) {
-    return input
+    var out = input;
+    for (var i = 0; i < 2; i++) {
+      out = out
+          .replaceAll('&lt;', '<')
+          .replaceAll('&gt;', '>')
+          .replaceAll('&amp;', '&')
+          .replaceAll('&quot;', '"')
+          .replaceAll('&#39;', "'")
+          .replaceAll('&apos;', "'")
+          .replaceAll('&nbsp;', ' ');
+    }
+    return out
         .replaceAll(RegExp(r'<[^>]*>'), ' ')
-        .replaceAll('&amp;', '&')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'")
-        .replaceAll('&nbsp;', ' ')
+        .replaceAll(RegExp(r'https?://\S+'), ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
   }
@@ -1211,6 +1275,13 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   }
 
   // === [18] AUDIO NEWS (TTS): Natural Indian Voices (bn-IN / en-IN), Active Filter & Chunked Playback ===
+    String _detectVoiceGender(Map? voice) {
+    if (voice == null) return '';
+    final text = '${voice['name'] ?? ''} ${voice['label'] ?? ''}'.toLowerCase();
+    if (text.contains('female') || text.contains('-f-') || text.contains('sfg') || text.contains('ind-f')) return 'female';
+    if (text.contains('male') || text.contains('-m-') || text.contains('ind-m')) return 'male';
+    return '';
+  }
   Future<void> _initTts() async {
     await _tts.awaitSpeakCompletion(true);
     await _tts.setVolume(1.0);
@@ -1218,11 +1289,36 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     final voices = await _refreshPlayableVoices();
     if (widget.autoStartAudio && mounted && !_stopRequested) {
       final preferred = widget.autoVoice;
+      final preferredName = (preferred?['name'] ?? '').trim();
       final preferredLoc = (preferred?['locale'] ?? '').toLowerCase();
       final matchesLang = preferred != null &&
           ((widget.article.lang == 'bn' && preferredLoc.startsWith('bn')) ||
               (widget.article.lang != 'bn' && preferredLoc.startsWith('en')));
-      final chosen = matchesLang ? preferred : (voices.isNotEmpty ? voices.first : <String, String>{'name': '', 'locale': widget.article.lang == 'bn' ? 'bn-IN' : 'en-IN'});
+      Map<String, String>? chosen;
+      if (matchesLang && preferredName.isNotEmpty) {
+        for (final v in voices) {
+          if ((v['name'] ?? '').trim() == preferredName) {
+            chosen = v;
+            break;
+          }
+        }
+      }
+      if (chosen == null && matchesLang && preferred != null) {
+        chosen = preferred;
+      }
+      if (chosen == null && voices.isNotEmpty) {
+        final prevGender = _detectVoiceGender(preferred);
+        if (prevGender.isNotEmpty) {
+          for (final v in voices) {
+            if (_detectVoiceGender(v) == prevGender) {
+              chosen = v;
+              break;
+            }
+          }
+        }
+        chosen ??= voices.first;
+      }
+      chosen ??= {'name': '', 'locale': widget.article.lang == 'bn' ? 'bn-IN' : 'en-IN'};
       await _speakArticleInChunks(chosen);
     }
   }
@@ -1396,7 +1492,7 @@ Future<void> _speakArticleInChunks(Map<String, String> voice) async {
     }
     final nextIndex = widget.currentIndex - 1;
     if (completedAll && !_stopRequested && mounted && !widget.openedFromBookmarks && nextIndex >= 0 && nextIndex < widget.homeArticles.length) {
-      for (var tick = 0; tick < 40; tick++) {
+           for (var tick = 0; tick < 20; tick++) {
         if (_stopRequested || !mounted) break;
         await Future<void>.delayed(const Duration(milliseconds: 250));
       }
