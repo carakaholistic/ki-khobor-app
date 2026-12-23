@@ -44,12 +44,70 @@ jobs:
           cp "$MANIFEST_FILE" /tmp/ki_manifest.xml
           cp "$ICON_FILE" /tmp/ki_icon.png
           flutter create . --project-name ki_khobor --org com.kikhobor --platforms=android,web
-          mkdir -p lib android/app/src/main/res/drawable assets
+          mkdir -p lib android/app/src/main/res/drawable assets android/app/src/main/kotlin/com/kikhobor/ki_khobor
           cp /tmp/ki_main.dart lib/main.dart
           cp /tmp/ki_pubspec.yaml pubspec.yaml
           cp /tmp/ki_manifest.xml android/app/src/main/AndroidManifest.xml
           cp /tmp/ki_icon.png assets/app_icon.png
           cp /tmp/ki_icon.png android/app/src/main/res/drawable/tv_banner.png
+
+          cat << 'KT' > android/app/src/main/kotlin/com/kikhobor/ki_khobor/MainActivity.kt
+          package com.kikhobor.ki_khobor
+
+          import android.content.Context
+          import android.os.PowerManager
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val CHANNEL = "ki_khobor/wakelock"
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "acquire" -> {
+                              try {
+                                  if (wakeLock == null) {
+                                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KiKhobor::AudioNewsWakeLock")
+                                      wakeLock?.setReferenceCounted(false)
+                                  }
+                                  if (wakeLock?.isHeld == false) {
+                                      wakeLock?.acquire(4 * 60 * 60 * 1000L)
+                                  }
+                                  result.success(true)
+                              } catch (_: Exception) {
+                                  result.success(false)
+                              }
+                          }
+                          "release" -> {
+                              try {
+                                  if (wakeLock?.isHeld == true) {
+                                      wakeLock?.release()
+                                  }
+                                  result.success(true)
+                              } catch (_: Exception) {
+                                  result.success(false)
+                              }
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  try {
+                      if (wakeLock?.isHeld == true) {
+                          wakeLock?.release()
+                      }
+                  } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          KT
 
           python3 -m pip install --break-system-packages --quiet pillow || true
           python3 - << 'PY'
