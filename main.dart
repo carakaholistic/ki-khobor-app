@@ -19,6 +19,11 @@ const String kApkDownloadUrl = 'https://github.com/carakaholistic/ki-khobor-app/
 const String kPortalSyncUrl = String.fromEnvironment('PORTAL_SYNC_URL', defaultValue: '');
 const String kBookmarksKey = 'ki_khobor_bookmarks_v1';
 const String kCustomPortalsKey = 'ki_khobor_custom_portals_v1';
+const String kCachedFeedKey = 'ki_khobor_cached_feed_v1';
+const String kLastSuggestionMsKey = 'ki_khobor_last_suggestion_ms_v1';
+const String kDismissedSuggestionsKey = 'ki_khobor_dismissed_suggestions_v1';
+const int kSuggestionIntervalMs = 30 * 24 * 60 * 60 * 1000;
+const MethodChannel kWakeLockChannel = MethodChannel('ki_khobor/wakelock');
 const int kBookmarkExpireMs = 24 * 60 * 60 * 1000;
 const int kHomeMaxAgeHours = 36;
 const List<String> kBlockedDomains = ['.bd', 'prothomalo.com', 'bdnews24.com', 'thedailystar.net', 'jugantor.com', 'kalerkantho.com', 'ittefaq.com.bd', 'samakal.com', 'dhakatribune.com'];
@@ -174,7 +179,27 @@ class CustomPortalStore {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getStringList(kCustomPortalsKey) ?? [];
   }
-static Future<String?> addPortalUrl(String rawInput) async {
+  static String normalizePortalDomain(String rawUrl) {
+    final trimmed = rawUrl.trim().toLowerCase();
+    if (trimmed.isEmpty) return '';
+    final siteMatch = RegExp(r'site:([a-z0-9.-]+)').firstMatch(trimmed);
+    var host = siteMatch != null
+        ? siteMatch.group(1)!
+        : (Uri.tryParse(trimmed.contains('://') ? trimmed : 'https://$trimmed')?.host.toLowerCase() ?? '');
+    for (final prefix in ['www.', 'm.', 'amp.', 'feeds.', 'rss.', 'epaper.']) {
+      if (host.startsWith(prefix)) {
+        host = host.substring(prefix.length);
+      }
+    }
+    return host;
+  }
+
+  static bool _domainsMatch(String a, String b) {
+    if (a.isEmpty || b.isEmpty) return false;
+    return a == b || a.endsWith('.$b') || b.endsWith('.$a');
+  }
+
+  static Future<String?> addPortalUrl(String rawInput, {Set<String> existingDomains = const {}}) async {
     var cleaned = rawInput.trim();
     if (cleaned.isEmpty) return 'Please enter a valid news portal or RSS link.';
     if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
@@ -187,8 +212,14 @@ static Future<String?> addPortalUrl(String rawInput) async {
     if (isBlockedHost(cleaned)) {
       return 'Bangladesh (.bd) portals are excluded by app rules.';
     }
-    final discovered = await _discoverAllSectionFeeds(cleaned);
+    final targetDomain = normalizePortalDomain(cleaned);
     final existing = await loadPortals();
+    final alreadyPresent = existingDomains.any((d) => _domainsMatch(targetDomain, d)) ||
+        existing.any((u) => _domainsMatch(targetDomain, normalizePortalDomain(u)));
+    if (alreadyPresent) {
+      return '__DUPLICATE__';
+    }
+    final discovered = await _discoverAllSectionFeeds(cleaned);
     var added = false;
     for (final feedUrl in discovered) {
       if (!isBlockedHost(feedUrl) && !existing.contains(feedUrl)) {
@@ -200,31 +231,48 @@ static Future<String?> addPortalUrl(String rawInput) async {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setStringList(kCustomPortalsKey, existing);
     }
-    unawaited(_syncFeedsAcrossDevices(uri.host.replaceFirst('www.', ''), discovered));
+    unawaited(_syncFeedsAcrossDevices(targetDomain.isNotEmpty ? targetDomain : uri.host.replaceFirst('www.', ''), discovered));
     return null;
   }
 
   static Future<List<String>> _discoverAllSectionFeeds(String portalUrl) async {
     final baseUri = Uri.parse(portalUrl);
-    final host = baseUri.host.replaceFirst('www.', '');
+    final rootUri = Uri(scheme: baseUri.scheme, host: baseUri.host);
+    final host = normalizePortalDomain(portalUrl);
     final validFeeds = <String>[];
     final seen = <String>{};
     bool isXmlFeed(String body) => body.contains('<item') || body.contains('<entry');
 
-    final initialBody = await _fetchTextWithCorsFallback(portalUrl);
+    final initialBody = await _fetchTextWithCorsFallback(portalUrl, timeout: const Duration(seconds: 6));
     if (initialBody != null && isXmlFeed(initialBody)) {
-      return [portalUrl];
+      seen.add(portalUrl);
+      validFeeds.add(portalUrl);
     }
 
     final candidates = <String>[];
-    if (initialBody != null) {
+    if (initialBody != null && !isXmlFeed(initialBody)) {
       candidates.addAll(_extractFeedLinksFromHtml(baseUri, initialBody));
     }
 
-    // Follow an RSS directory page (e.g. /rss or /rss-feeds) one level deep for section feeds
-    final dirPages = candidates.where((u) => !u.endsWith('.xml') && (u.toLowerCase().contains('/rss') || u.toLowerCase().contains('/feed'))).take(3).toList();
-    for (final dirUrl in dirPages) {
-      final dirBody = await _fetchTextWithCorsFallback(dirUrl);
+    // Also inspect homepage if user entered a sub-page or single feed URL so all columns are discovered
+    if (baseUri.path.isNotEmpty && baseUri.path != '/') {
+      final homeBody = await _fetchTextWithCorsFallback(rootUri.toString(), timeout: const Duration(seconds: 5));
+      if (homeBody != null && !isXmlFeed(homeBody)) {
+        candidates.addAll(_extractFeedLinksFromHtml(rootUri, homeBody));
+      }
+    }
+
+    // Follow RSS directory pages (e.g. /rss, /rss-feeds, /feeds) one level deep for all column feeds
+    final dirPages = candidates
+        .where((u) => !u.endsWith('.xml') && (u.toLowerCase().contains('/rss') || u.toLowerCase().contains('/feed')))
+        .take(5)
+        .toList();
+    final dirBodies = await Future.wait(
+      dirPages.map((u) => _fetchTextWithCorsFallback(u, timeout: const Duration(seconds: 5))),
+    );
+    for (var i = 0; i < dirPages.length; i++) {
+      final dirUrl = dirPages[i];
+      final dirBody = dirBodies[i];
       if (dirBody == null) continue;
       if (isXmlFeed(dirBody)) {
         if (seen.add(dirUrl)) validFeeds.add(dirUrl);
@@ -233,26 +281,67 @@ static Future<String?> addPortalUrl(String rawInput) async {
       }
     }
 
-    // Probe standard CMS paths if HTML exposed no links
-    if (candidates.isEmpty && validFeeds.isEmpty) {
-      for (final path in ['/feed/', '/rss', '/rss.xml', '/feed.xml', '/atom.xml', '/news/rss', '/index.xml']) {
-        candidates.add(baseUri.resolve(path).toString());
-      }
+    // Probe comprehensive section & regional columns (National, International, Bengal, South Bengal, Kolkata, Howrah, etc.)
+    const sectionPaths = [
+      '/feed/',
+      '/rss',
+      '/rss.xml',
+      '/feed.xml',
+      '/atom.xml',
+      '/news/rss',
+      '/rss/national',
+      '/rss/india',
+      '/rss/international',
+      '/rss/world',
+      '/rss/west-bengal',
+      '/rss/bengal',
+      '/rss/south-bengal',
+      '/rss/kolkata',
+      '/rss/calcutta',
+      '/rss/howrah',
+      '/category/national/feed/',
+      '/category/india/feed/',
+      '/category/international/feed/',
+      '/category/world/feed/',
+      '/category/west-bengal/feed/',
+      '/category/bengal/feed/',
+      '/category/south-bengal/feed/',
+      '/category/kolkata/feed/',
+      '/category/howrah/feed/',
+      '/section/india/feed/',
+      '/section/world/feed/',
+      '/section/cities/kolkata/feed/',
+    ];
+    for (final path in sectionPaths) {
+      candidates.add(rootUri.resolve(path).toString());
     }
 
-    // Validate each discovered section feed (cap at 12 per portal to keep memory low)
+    // Validate discovered section feeds in parallel batches (cap at 25 columns per portal)
+    final toCheck = <String>[];
+    final queued = <String>{...seen};
     for (final url in candidates) {
-      if (validFeeds.length >= 12) break;
-      if (!seen.add(url) || isBlockedHost(url)) continue;
       final lower = url.toLowerCase();
       if (lower.contains('/comments/') || lower.contains('comment')) continue;
-      final body = await _fetchTextWithCorsFallback(url);
-      if (body != null && isXmlFeed(body)) {
-        validFeeds.add(url);
+      if (isBlockedHost(url) || !queued.add(url)) continue;
+      toCheck.add(url);
+      if (toCheck.length >= 36) break;
+    }
+
+    const batchSize = 6;
+    for (var i = 0; i < toCheck.length && validFeeds.length < 25; i += batchSize) {
+      final batch = toCheck.sublist(i, i + batchSize > toCheck.length ? toCheck.length : i + batchSize);
+      final results = await Future.wait(
+        batch.map((u) => _fetchTextWithCorsFallback(u, timeout: const Duration(seconds: 4))),
+      );
+      for (var j = 0; j < batch.length && validFeeds.length < 25; j++) {
+        final body = results[j];
+        if (body != null && isXmlFeed(body) && seen.add(batch[j])) {
+          validFeeds.add(batch[j]);
+        }
       }
     }
 
-    // Guaranteed fallback if portal has no public RSS feed at all
+    // Guaranteed all-columns fallback via Google News site search if portal exposes no public RSS feeds
     if (validFeeds.isEmpty) {
       final isBn = initialBody != null && RegExp(r'[\u0980-\u09FF]').hasMatch(initialBody);
       final langParam = isBn ? 'hl=bn&gl=IN&ceid=IN:bn' : 'hl=en-IN&gl=IN&ceid=IN:en';
@@ -303,7 +392,7 @@ static Future<String?> addPortalUrl(String rawInput) async {
       ).timeout(const Duration(seconds: 12));
     } catch (_) {}
   }
-  static Future<String?> _fetchTextWithCorsFallback(String url) async {
+  static Future<String?> _fetchTextWithCorsFallback(String url, {Duration timeout = const Duration(seconds: 7)}) async {
     final headers = kIsWeb
         ? const <String, String>{}
         : const <String, String>{
@@ -324,7 +413,7 @@ static Future<String?> addPortalUrl(String rawInput) async {
     for (final target in candidates) {
       try {
         final useHeaders = target == url ? headers : const <String, String>{};
-        final resp = await http.get(Uri.parse(target), headers: useHeaders).timeout(const Duration(seconds: 9));
+        final resp = await http.get(Uri.parse(target), headers: useHeaders).timeout(timeout);
         if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
           return utf8.decode(resp.bodyBytes, allowMalformed: true);
         }
@@ -332,106 +421,95 @@ static Future<String?> addPortalUrl(String rawInput) async {
     }
     return null;
   }
-  static Future<List<NewsArticle>> fetchArticlesFromCustomPortals() async {
-    final portals = await loadPortals();
-    final upgradedPortals = <String>[];
-    var portalsChanged = false;
-    for (final p in portals) {
-      final gSite = RegExp(r'news\.google\.com/rss/search\?q=site:([a-zA-Z0-9.-]+)').firstMatch(p);
-      if (gSite != null) {
-        final directFeeds = await _discoverAllSectionFeeds('https://${gSite.group(1)!}');
-        final realDirect = directFeeds.where((u) => !u.contains('news.google.com')).toList();
-        if (realDirect.isNotEmpty) {
-          for (final rf in realDirect) {
-            if (!upgradedPortals.contains(rf)) upgradedPortals.add(rf);
-          }
-          portalsChanged = true;
-          continue;
+  static Future<List<NewsArticle>> _fetchSingleCustomPortal(String portalUrl) async {
+    if (isBlockedHost(portalUrl)) return const [];
+    final collected = <NewsArticle>[];
+    try {
+      var body = await _fetchTextWithCorsFallback(portalUrl, timeout: const Duration(seconds: 5));
+      if (body == null) return const [];
+      if (!body.contains('<item') && !body.contains('<entry')) {
+        final rssMatch = RegExp(r'''<link[^>]+type=["']application/(?:rss|atom)\+xml["'][^>]+href=["']([^"']+)["']''', caseSensitive: false).firstMatch(body);
+        if (rssMatch != null) {
+          final rssUrl = Uri.parse(portalUrl).resolve(rssMatch.group(1)!).toString();
+          body = await _fetchTextWithCorsFallback(rssUrl, timeout: const Duration(seconds: 5)) ?? body;
         }
       }
-      if (!upgradedPortals.contains(p)) upgradedPortals.add(p);
-    }
-    if (portalsChanged) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(kCustomPortalsKey, upgradedPortals);
-    }
+      final fallbackHost = Uri.parse(portalUrl).host.replaceFirst('www.', '');
+      final items = RegExp(r'<(?:item|entry)\b[^>]*>([\s\S]*?)</(?:item|entry)>', caseSensitive: false).allMatches(body);
+      var count = 0;
+      for (final m in items) {
+        if (count >= 8) break;
+        final block = m.group(1) ?? '';
+        var title = _stripHtml(_extractTag(block, 'title'));
+        final link = _extractLink(block);
+        if (title.isEmpty || link.isEmpty || isBlockedHost(link)) continue;
+        final pubRaw = _extractTag(block, 'pubDate').isNotEmpty ? _extractTag(block, 'pubDate') : _extractTag(block, 'updated');
+        final pubIso = _parseToIso(pubRaw);
 
-    final collected = <NewsArticle>[];
-    for (final portalUrl in upgradedPortals) {
-      if (isBlockedHost(portalUrl)) continue;
-      try {
-        var body = await _fetchTextWithCorsFallback(portalUrl);
-        if (body == null) continue;
-        if (!body.contains('<item') && !body.contains('<entry')) {
-          final rssMatch = RegExp(r'''<link[^>]+type=["']application/(?:rss|atom)\+xml["'][^>]+href=["']([^"']+)["']''', caseSensitive: false).firstMatch(body);
-          if (rssMatch != null) {
-            final rssUrl = Uri.parse(portalUrl).resolve(rssMatch.group(1)!).toString();
-            body = await _fetchTextWithCorsFallback(rssUrl) ?? body;
+        // Extract real newspaper/source name instead of news.google.com
+        var sourceName = _stripHtml(_extractTag(block, 'source'));
+        final dashIdx = title.lastIndexOf(' - ');
+        if (dashIdx > 15 && dashIdx < title.length - 3) {
+          final trailingSource = title.substring(dashIdx + 3).trim();
+          if (sourceName.isEmpty) sourceName = trailingSource;
+          if (trailingSource.toLowerCase() == sourceName.toLowerCase()) {
+            title = title.substring(0, dashIdx).trim();
           }
         }
-        final fallbackHost = Uri.parse(portalUrl).host.replaceFirst('www.', '');
-        final items = RegExp(r'<(?:item|entry)\b[^>]*>([\s\S]*?)</(?:item|entry)>', caseSensitive: false).allMatches(body);
-        var count = 0;
-        for (final m in items) {
-          if (count >= 8) break;
-          final block = m.group(1) ?? '';
-          var title = _stripHtml(_extractTag(block, 'title'));
-          final link = _extractLink(block);
-          if (title.isEmpty || link.isEmpty || isBlockedHost(link)) continue;
-          final pubRaw = _extractTag(block, 'pubDate').isNotEmpty ? _extractTag(block, 'pubDate') : _extractTag(block, 'updated');
-          final pubIso = _parseToIso(pubRaw);
-
-          // Extract real newspaper/source name instead of news.google.com
-          var sourceName = _stripHtml(_extractTag(block, 'source'));
-          final dashIdx = title.lastIndexOf(' - ');
-          if (dashIdx > 15 && dashIdx < title.length - 3) {
-            final trailingSource = title.substring(dashIdx + 3).trim();
-            if (sourceName.isEmpty) sourceName = trailingSource;
-            if (trailingSource.toLowerCase() == sourceName.toLowerCase()) {
-              title = title.substring(0, dashIdx).trim();
-            }
-          }
-          if (sourceName.isEmpty) {
-            final siteMatch = RegExp(r'site:([a-zA-Z0-9.-]+)').firstMatch(portalUrl);
-            sourceName = siteMatch != null ? siteMatch.group(1)!.replaceFirst('www.', '') : fallbackHost;
-          }
-
-          // Extract real article body & content gist (never raw links)
-          var rawDesc = _extractTag(block, 'content:encoded');
-          if (rawDesc.isEmpty) rawDesc = _extractTag(block, 'description');
-          if (rawDesc.isEmpty) rawDesc = _extractTag(block, 'summary');
-          var desc = _stripHtml(rawDesc);
-          if (desc.toLowerCase() == title.toLowerCase() || desc.toLowerCase() == '$title $sourceName'.toLowerCase() || desc.startsWith('http')) {
-            desc = '';
-          }
-          var fullBody = desc;
-          if (fullBody.length < 240) {
-            final fetchedBody = await extractArticleBodyFromUrl(link);
-            if (fetchedBody.length > fullBody.length) {
-              fullBody = fetchedBody;
-            }
-          }
-          if (fullBody.isEmpty) fullBody = title;
-          final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('$title $fullBody');
-          final gistText = buildCleanGist(fullBody, title, isBn);
-          final article = NewsArticle(
-            id: 'custom_${link.hashCode.abs()}',
-            headline: title,
-            source: sourceName,
-            lang: isBn ? 'bn' : 'en',
-            publishedAt: pubIso,
-            gist: gistText,
-            fullText: fullBody,
-            canonicalUrl: link,
-          );
-          if (article.isWithin36Hours()) {
-            collected.add(article);
-            count++;
-          }
+        if (sourceName.isEmpty) {
+          final siteMatch = RegExp(r'site:([a-zA-Z0-9.-]+)').firstMatch(portalUrl);
+          sourceName = siteMatch != null ? siteMatch.group(1)!.replaceFirst('www.', '') : fallbackHost;
         }
-      } catch (_) {}
-    }
+
+        // Fast RSS-level summary on Home Screen; full article body is fetched on-demand when opened or read
+        var rawDesc = _extractTag(block, 'content:encoded');
+        if (rawDesc.isEmpty) rawDesc = _extractTag(block, 'description');
+        if (rawDesc.isEmpty) rawDesc = _extractTag(block, 'summary');
+        var desc = _stripHtml(rawDesc);
+        if (desc.toLowerCase() == title.toLowerCase() || desc.toLowerCase() == '$title $sourceName'.toLowerCase() || desc.startsWith('http')) {
+          desc = '';
+        }
+        final fullBody = desc.isNotEmpty ? desc : title;
+        final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('$title $fullBody');
+        final gistText = buildCleanGist(fullBody, title, isBn);
+        final article = NewsArticle(
+          id: 'custom_${link.hashCode.abs()}',
+          headline: title,
+          source: sourceName,
+          lang: isBn ? 'bn' : 'en',
+          publishedAt: pubIso,
+          gist: gistText,
+          fullText: fullBody,
+          canonicalUrl: link,
+        );
+        if (article.isWithin36Hours()) {
+          collected.add(article);
+          count++;
+        }
+      }
+    } catch (_) {}
     return collected;
+  }
+  static Future<List<NewsArticle>> fetchArticlesFromCustomPortals({
+    Set<String> alreadyInBackendDomains = const {},
+    Duration globalBudget = const Duration(seconds: 10),
+  }) async {
+    final portals = await loadPortals();
+    if (portals.isEmpty) return const [];
+    final activePortals = portals.where((p) {
+      if (isBlockedHost(p)) return false;
+      final dom = normalizePortalDomain(p);
+      return !alreadyInBackendDomains.any((b) => _domainsMatch(dom, b));
+    }).toList();
+    if (activePortals.isEmpty) return const [];
+    try {
+      final perPortalLists = await Future.wait(
+        activePortals.map(_fetchSingleCustomPortal),
+      ).timeout(globalBudget, onTimeout: () => const <List<NewsArticle>>[]);
+      return [for (final list in perPortalLists) ...list];
+    } catch (_) {
+      return const [];
+    }
   }
   static Future<String> extractArticleBodyFromUrl(String url) async {
     final isGoogleNews = url.toLowerCase().contains('news.google.com');
@@ -685,10 +763,42 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
   String? _error;
   Timer? _autoTimer;
   String _selectedLanguage = 'all';
+  String _selectedSource = 'all';
+  List<String> _backendPortalNames = [];
+  Set<String> _backendPortalDomains = {};
+  bool _suggestionCheckedThisSession = false;
   bool _showUpdateBanner = false;
   String _latestApkUrl = kApkDownloadUrl;
   String get _selectedLanguageLabel => _selectedLanguage == 'bn' ? 'Bengali' : (_selectedLanguage == 'en' ? 'English' : 'All');
-  List<NewsArticle> get _filteredArticles => _selectedLanguage == 'all' ? _articles : _articles.where((a) => a.lang == _selectedLanguage).toList();
+  String get _selectedSourceLabel => _selectedSource == 'all' ? 'All' : _selectedSource;
+  List<String> get _availableSources {
+    final map = <String, String>{};
+    for (final name in _backendPortalNames) {
+      final clean = name.trim();
+      if (clean.isNotEmpty) map.putIfAbsent(clean.toLowerCase(), () => clean);
+    }
+    for (final a in _articles) {
+      final clean = a.source.trim();
+      if (clean.isNotEmpty) map.putIfAbsent(clean.toLowerCase(), () => clean);
+    }
+    final list = map.values.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return list;
+  }
+  Set<String> get _allKnownDomains {
+    final domains = <String>{..._backendPortalDomains};
+    for (final a in _articles) {
+      final dom = CustomPortalStore.normalizePortalDomain(a.canonicalUrl);
+      if (dom.isNotEmpty) domains.add(dom);
+    }
+    return domains;
+  }
+  List<NewsArticle> get _filteredArticles {
+    return _articles.where((a) {
+      final langOk = _selectedLanguage == 'all' || a.lang == _selectedLanguage;
+      final sourceOk = _selectedSource == 'all' || a.source.trim().toLowerCase() == _selectedSource.trim().toLowerCase();
+      return langOk && sourceOk;
+    }).toList();
+  }
   @override
   void initState() {
     super.initState();
@@ -703,7 +813,45 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
   }
   Future<void> _initAndFetch() async {
     await BookmarkStore.loadAndPurgeExpired();
-    await _fetchFeed();
+    await _loadCachedFeedFirst();
+    await _fetchFeed(silent: _articles.isNotEmpty);
+  }
+  Future<void> _loadCachedFeedFirst() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(kCachedFeedKey);
+      if (raw == null || raw.isEmpty) return;
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      _parseBackendPortals(data);
+      final cachedList = (data['articles'] as List? ?? [])
+          .map((e) => NewsArticle.fromJson(e as Map<String, dynamic>))
+          .where((a) => a.headline.isNotEmpty && a.fullText.isNotEmpty && a.isWithin36Hours())
+          .toList();
+      if (cachedList.isNotEmpty && mounted) {
+        cachedList.sort((a, b) => b.publishedAt.compareTo(a.publishedAt));
+        setState(() {
+          _articles = cachedList;
+          _loading = false;
+        });
+      }
+    } catch (_) {}
+  }
+  void _parseBackendPortals(Map<String, dynamic> data) {
+    final rawPortals = data['portals'];
+    if (rawPortals is List) {
+      final names = <String>[];
+      final domains = <String>{};
+      for (final item in rawPortals) {
+        if (item is Map) {
+          final n = (item['name'] ?? '').toString().trim();
+          final d = CustomPortalStore.normalizePortalDomain((item['domain'] ?? '').toString());
+          if (n.isNotEmpty) names.add(n);
+          if (d.isNotEmpty) domains.add(d);
+        }
+      }
+      _backendPortalNames = names;
+      _backendPortalDomains = domains;
+    }
   }
   Future<void> _checkForAppUpdate() async {
     if (kIsWeb) return;
@@ -742,36 +890,126 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
         _error = null;
       });
     }
+    final hardDeadline = DateTime.now().add(const Duration(seconds: 26));
     try {
-      final res = await http.get(Uri.parse('$kFeedUrl?t=${DateTime.now().millisecondsSinceEpoch}')).timeout(const Duration(seconds: 8));
+      final res = await http
+          .get(Uri.parse('$kFeedUrl?t=${DateTime.now().millisecondsSinceEpoch}'))
+          .timeout(const Duration(seconds: 8));
       if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
-      final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      final bodyText = utf8.decode(res.bodyBytes);
+      final data = jsonDecode(bodyText) as Map<String, dynamic>;
+      _parseBackendPortals(data);
+      unawaited(SharedPreferences.getInstance().then((prefs) => prefs.setString(kCachedFeedKey, bodyText)));
+
       final list = (data['articles'] as List? ?? [])
           .map((e) => NewsArticle.fromJson(e as Map<String, dynamic>))
           .where((a) => a.headline.isNotEmpty && a.fullText.isNotEmpty && a.isWithin36Hours())
           .toList();
-      final customList = await CustomPortalStore.fetchArticlesFromCustomPortals();
-      final seenUrls = list.map((a) => a.canonicalUrl).toSet();
-      for (final c in customList) {
-        if (!seenUrls.contains(c.canonicalUrl)) {
-          list.add(c);
-          seenUrls.add(c.canonicalUrl);
-        }
-      }
       list.sort((a, b) => b.publishedAt.compareTo(a.publishedAt));
       if (mounted) {
         setState(() {
           _articles = list;
           _loading = false;
+          _error = null;
         });
+      }
+
+      // Check monthly Kolkata news-source suggestion (at most once every 30 days)
+      if (!_suggestionCheckedThisSession && data['suggested_source'] != null) {
+        _suggestionCheckedThisSession = true;
+        unawaited(_maybeShowMonthlySourceSuggestion(data['suggested_source']));
+      }
+
+      // Fetch any custom portals not already covered by backend in parallel within strict time budget
+      final remainingMs = hardDeadline.difference(DateTime.now()).inMilliseconds;
+      if (remainingMs > 1500) {
+        final budgetMs = remainingMs > 10000 ? 10000 : remainingMs;
+        final customList = await CustomPortalStore.fetchArticlesFromCustomPortals(
+          alreadyInBackendDomains: _backendPortalDomains,
+          globalBudget: Duration(milliseconds: budgetMs),
+        );
+        if (customList.isNotEmpty && mounted) {
+          final merged = List<NewsArticle>.from(list);
+          final seenUrls = merged.map((a) => a.canonicalUrl).toSet();
+          for (final c in customList) {
+            if (!seenUrls.contains(c.canonicalUrl)) {
+              merged.add(c);
+              seenUrls.add(c.canonicalUrl);
+            }
+          }
+          merged.sort((a, b) => b.publishedAt.compareTo(a.publishedAt));
+          setState(() {
+            _articles = merged;
+            _loading = false;
+          });
+        }
       }
     } catch (_) {
       if (mounted && !silent) {
         setState(() {
           _loading = false;
-          _error = 'Unable to retrieve live feed. Check internet or open Bookmark for offline reading.';
+          if (_articles.isEmpty) {
+            _error = 'Unable to retrieve live feed. Check internet or open Bookmark for offline reading.';
+          }
         });
       }
+    }
+  }
+  Future<void> _maybeShowMonthlySourceSuggestion(dynamic rawSuggestion) async {
+    if (rawSuggestion is! Map) return;
+    final name = (rawSuggestion['name'] ?? '').toString().trim();
+    final url = (rawSuggestion['url'] ?? '').toString().trim();
+    if (name.isEmpty || url.isEmpty) return;
+    final domain = CustomPortalStore.normalizePortalDomain(url);
+    if (domain.isEmpty || CustomPortalStore.isBlockedHost(url)) return;
+    if (_allKnownDomains.any((d) => d == domain || d.endsWith('.$domain') || domain.endsWith('.$d'))) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    final existingCustom = await CustomPortalStore.loadPortals();
+    if (existingCustom.any((u) => CustomPortalStore.normalizePortalDomain(u) == domain)) return;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final lastShownMs = prefs.getInt(kLastSuggestionMsKey) ?? 0;
+    if (lastShownMs > 0 && (nowMs - lastShownMs) < kSuggestionIntervalMs) return;
+
+    final dismissed = prefs.getStringList(kDismissedSuggestionsKey) ?? <String>[];
+    if (dismissed.contains(domain)) return;
+
+    await prefs.setInt(kLastSuggestionMsKey, nowMs);
+    if (!mounted) return;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('New News Source Found', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        content: Text(
+          '$name news-source has been found online. Would you like to add it to the news-articles database?',
+          style: const TextStyle(color: KiColors.goldSoft, fontSize: 16, height: 1.45),
+        ),
+        actions: [
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(foregroundColor: KiColors.tealTextSoft, side: const BorderSide(color: KiColors.goldAntique)),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('No', style: TextStyle(fontWeight: FontWeight.w600)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Yes', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (accepted == true) {
+      final err = await CustomPortalStore.addPortalUrl(url, existingDomains: _allKnownDomains);
+      if (err == null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('News portal added! Refreshing news feed...'), backgroundColor: KiColors.surfaceFocusTeal),
+        );
+        await _fetchFeed();
+      }
+    } else if (accepted == false) {
+      dismissed.add(domain);
+      await prefs.setStringList(kDismissedSuggestionsKey, dismissed);
     }
   }
 Future<void> _openArticle(NewsArticle article) async {
@@ -830,6 +1068,44 @@ Future<void> _openArticle(NewsArticle article) async {
     );
   }
 
+  // === [11B] HAMBURGER MENU DIALOG: Filter News Source (Scrollable Radio List) ===
+  void _showSourceFilterDialog() {
+    Navigator.of(context).pop();
+    final sources = <String>['all', ..._availableSources];
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Filter News Source', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        content: SizedBox(
+          width: 380,
+          height: 360,
+          child: ListView.builder(
+            shrinkWrap: true,
+            itemCount: sources.length,
+            itemBuilder: (_, i) {
+              final code = sources[i];
+              final label = code == 'all' ? 'All' : code;
+              final isSelected = _selectedSource.toLowerCase() == code.toLowerCase();
+              return ListTile(
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                tileColor: isSelected ? KiColors.surfaceFocusTeal : Colors.transparent,
+                leading: Icon(isSelected ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded, color: KiColors.goldBright),
+                title: Text(label, style: TextStyle(color: isSelected ? KiColors.goldBright : KiColors.goldSoft, fontSize: 16.5, fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500)),
+                onTap: () {
+                  setState(() => _selectedSource = code);
+                  Navigator.of(ctx).pop();
+                },
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel', style: TextStyle(color: KiColors.tealTextSoft))),
+        ],
+      ),
+    );
+  }
+
   // === [12] HAMBURGER MENU DIALOG: Add News Portal (Rectangular Input Box + Enter) ===
   void _showAddPortalDialog() {
     Navigator.of(context).pop();
@@ -842,7 +1118,11 @@ String? errorMsg;
         isScanning = true;
         errorMsg = null;
       });
-      final err = await CustomPortalStore.addPortalUrl(controller.text);
+      final err = await CustomPortalStore.addPortalUrl(controller.text, existingDomains: _allKnownDomains);
+      if (err == '__DUPLICATE__') {
+        if (ctx.mounted) Navigator.of(ctx).pop();
+        return;
+      }
       if (err != null) {
         if (ctx.mounted) {
           setDlgState(() {
@@ -993,6 +1273,16 @@ ElevatedButton(
                 child: Text(_selectedLanguageLabel, style: const TextStyle(color: KiColors.goldBright, fontSize: 12, fontWeight: FontWeight.w600)),
               ),
             ],
+            if (_selectedSource != 'all') ...[
+              const SizedBox(width: 8),
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(color: KiColors.surfaceFocusTeal, borderRadius: BorderRadius.circular(6), border: Border.all(color: KiColors.goldAntique)),
+                  child: Text(_selectedSourceLabel, overflow: TextOverflow.ellipsis, maxLines: 1, style: const TextStyle(color: KiColors.goldBright, fontSize: 12, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            ],
           ],
         ),
         bottom: PreferredSize(preferredSize: const Size.fromHeight(1.5), child: Container(height: 1.5, color: KiColors.goldAntique.withValues(alpha: 0.6))),
@@ -1032,7 +1322,7 @@ ElevatedButton(
                 subtitle: const Text('Offline articles with 24h auto-clear & heart pinning to keep permanently!', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
                 onTap: () {
                   Navigator.of(context).pop();
-                  Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BookmarksScreen()));
+                  Navigator.of(context).push(MaterialPageRoute(builder: (_) => BookmarksScreen(homeArticles: _filteredArticles)));
                 },
               ),
               const Divider(color: KiColors.borderTeal, indent: 16, endIndent: 16),
@@ -1041,6 +1331,13 @@ ElevatedButton(
                 title: const Text('Filter News Language', style: TextStyle(color: KiColors.goldSoft, fontSize: 17, fontWeight: FontWeight.w600)),
                 subtitle: Text('Showing: $_selectedLanguageLabel', style: const TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
                 onTap: _showLanguageFilterDialog,
+              ),
+              const Divider(color: KiColors.borderTeal, indent: 16, endIndent: 16),
+              ListTile(
+                leading: const Icon(Icons.newspaper_rounded, color: KiColors.goldBright),
+                title: const Text('Filter News Source', style: TextStyle(color: KiColors.goldSoft, fontSize: 17, fontWeight: FontWeight.w600)),
+                subtitle: Text('Showing: $_selectedSourceLabel', style: const TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
+                onTap: _showSourceFilterDialog,
               ),
               const Divider(color: KiColors.borderTeal, indent: 16, endIndent: 16),
               ListTile(
@@ -1247,7 +1544,8 @@ class NewsSnippetCollection extends StatelessWidget {
 
 // === [16] BOOKMARKS SCREEN: Offline Reading List (Same Format as Home Screen) ===
 class BookmarksScreen extends StatefulWidget {
-  const BookmarksScreen({super.key});
+  final List<NewsArticle> homeArticles;
+  const BookmarksScreen({super.key, this.homeArticles = const []});
   @override
   State<BookmarksScreen> createState() => _BookmarksScreenState();
 }
@@ -1268,9 +1566,19 @@ class _BookmarksScreenState extends State<BookmarksScreen> {
       });
     }
   }
-Future<void> _openBookmarked(NewsArticle article) async {
+  Future<void> _openBookmarked(NewsArticle article) async {
+    final idx = widget.homeArticles.indexWhere(
+      (a) => a.id == article.id || (a.canonicalUrl.isNotEmpty && a.canonicalUrl == article.canonicalUrl),
+    );
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => ArticleReaderScreen(article: article, openedFromBookmarks: true)),
+      MaterialPageRoute(
+        builder: (_) => ArticleReaderScreen(
+          article: article,
+          openedFromBookmarks: true,
+          homeArticles: widget.homeArticles,
+          currentIndex: idx,
+        ),
+      ),
     );
     await _reload();
   }
@@ -1279,29 +1587,8 @@ Future<void> _openBookmarked(NewsArticle article) async {
     await _reload();
   }
   Future<void> _confirmRemoveBookmark(NewsArticle article) async {
-    final confirmed = await showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Remove Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
-        content: const Text('Do you want to permanently remove this news article from Bookmark?', style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, height: 1.45)),
-        actions: [
-          OutlinedButton(
-            style: OutlinedButton.styleFrom(foregroundColor: KiColors.tealTextSoft, side: const BorderSide(color: KiColors.goldAntique)),
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('No', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Yes', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      await BookmarkStore.removePermanently(article.id);
-      await _reload();
-    }
+    await BookmarkStore.removePermanently(article.id);
+    await _reload();
   }
 
   @override
@@ -1379,7 +1666,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     _ensureFullArticleBody();
     _initTts();
   }
-  Future<void> _ensureFullArticleBody() async {
+  Future<void> _ensureFullArticleBody({bool saveToBookmark = true}) async {
     final targetArticle = _currentArticle;
     final current = _resolvedFullText.trim();
     final needsFetch = current.length < 240 || current.toLowerCase() == targetArticle.headline.trim().toLowerCase();
@@ -1392,18 +1679,20 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
         _resolvedFullText = fetched;
         _resolvedGist = newGist;
       });
-      await BookmarkStore.autoSaveOnOpen(
-        NewsArticle(
-          id: targetArticle.id,
-          headline: targetArticle.headline,
-          source: targetArticle.source,
-          lang: isBn ? 'bn' : 'en',
-          publishedAt: targetArticle.publishedAt,
-          gist: newGist,
-          fullText: fetched,
-          canonicalUrl: targetArticle.canonicalUrl,
-        ),
-      );
+      if (saveToBookmark) {
+        await BookmarkStore.autoSaveOnOpen(
+          NewsArticle(
+            id: targetArticle.id,
+            headline: targetArticle.headline,
+            source: targetArticle.source,
+            lang: isBn ? 'bn' : 'en',
+            publishedAt: targetArticle.publishedAt,
+            gist: newGist,
+            fullText: fetched,
+            canonicalUrl: targetArticle.canonicalUrl,
+          ),
+        );
+      }
     }
   }
   Future<void> _loadPinnedState() async {
@@ -1411,9 +1700,16 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     final pinned = items.any((b) => b.article.id == _currentArticle.id && b.isPinned);
     if (mounted) setState(() => _isPinned = pinned);
   }
+  Future<void> _setWakeLock(bool acquire) async {
+    if (kIsWeb) return;
+    try {
+      await kWakeLockChannel.invokeMethod(acquire ? 'acquire' : 'release');
+    } catch (_) {}
+  }
   @override
   void dispose() {
     _stopRequested = true;
+    unawaited(_setWakeLock(false));
     _tts.stop();
     _scrollController.dispose();
     super.dispose();
@@ -1602,64 +1898,72 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   Future<void> _speakArticleInChunks(Map<String, String> initialVoice) async {
     _stopRequested = false;
     await _tts.stop();
+    await _setWakeLock(true);
     if (mounted) setState(() => _isSpeaking = true);
     var activeVoice = initialVoice;
-    while (mounted && !_stopRequested) {
-      final locale = activeVoice['locale'] ?? (_currentArticle.lang == 'bn' ? 'bn-IN' : 'en-IN');
-      await _tts.setLanguage(locale);
-      if ((activeVoice['name'] ?? '').isNotEmpty) {
-        await _tts.setVoice({'name': activeVoice['name']!, 'locale': locale});
-      }
-      await _tts.setSpeechRate(_currentArticle.lang == 'bn' ? 0.45 : 0.48);
-      await _tts.setPitch(1.0);
-      final chunks = _splitIntoSpeakableChunks('${_currentArticle.headline}। $_resolvedFullText');
-      var completedAll = true;
-      for (final chunk in chunks) {
-        if (_stopRequested || !mounted) {
-          completedAll = false;
-          break;
+    try {
+      while (mounted && !_stopRequested) {
+        final locale = activeVoice['locale'] ?? (_currentArticle.lang == 'bn' ? 'bn-IN' : 'en-IN');
+        await _tts.setLanguage(locale);
+        if ((activeVoice['name'] ?? '').isNotEmpty) {
+          await _tts.setVoice({'name': activeVoice['name']!, 'locale': locale});
         }
-        final result = await _tts.speak(chunk);
-        if (result != 1 && !kIsWeb) {
-          completedAll = false;
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Selected voice could not play. Tap Refresh inside Audio News to pick another active voice.'), backgroundColor: KiColors.surfaceFocusTeal),
-            );
+        await _tts.setSpeechRate(_currentArticle.lang == 'bn' ? 0.45 : 0.48);
+        await _tts.setPitch(1.0);
+        final chunks = _splitIntoSpeakableChunks('${_currentArticle.headline}। $_resolvedFullText');
+        var completedAll = true;
+        for (final chunk in chunks) {
+          if (_stopRequested || !mounted) {
+            completedAll = false;
+            break;
           }
-          break;
+          final result = await _tts.speak(chunk);
+          if (result != 1 && !kIsWeb) {
+            completedAll = false;
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Selected voice could not play. Tap Refresh inside Audio News to pick another active voice.'), backgroundColor: KiColors.surfaceFocusTeal),
+              );
+            }
+            break;
+          }
         }
-      }
-      if (!completedAll || _stopRequested || !mounted) break;
-      final nextIndex = _currentIndex - 1;
-      if (widget.openedFromBookmarks || nextIndex < 0 || nextIndex >= widget.homeArticles.length) {
-        break;
-      }
-      for (var tick = 0; tick < 20; tick++) {
+        if (!completedAll || _stopRequested || !mounted) break;
+        final int nextIndex;
+        if (_currentIndex < 0) {
+          if (widget.homeArticles.isEmpty) break;
+          nextIndex = widget.homeArticles.length - 1;
+        } else {
+          nextIndex = _currentIndex - 1;
+          if (nextIndex < 0 || nextIndex >= widget.homeArticles.length) break;
+        }
+        final waitUntil = DateTime.now().add(const Duration(seconds: 5));
+        while (DateTime.now().isBefore(waitUntil)) {
+          if (_stopRequested || !mounted) break;
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
         if (_stopRequested || !mounted) break;
-        await Future<void>.delayed(const Duration(milliseconds: 250));
+        final nextArticle = widget.homeArticles[nextIndex];
+        setState(() {
+          _currentArticle = nextArticle;
+          _currentIndex = nextIndex;
+          _resolvedGist = nextArticle.gist;
+          _resolvedFullText = nextArticle.fullText;
+        });
+        if (_scrollController.hasClients) {
+          _scrollController.jumpTo(0);
+        }
+        unawaited(_loadPinnedState());
+        await _ensureFullArticleBody(saveToBookmark: false);
+        if (_stopRequested || !mounted) break;
+        final nextVoices = await _refreshPlayableVoices();
+        if (_stopRequested || !mounted) break;
+        activeVoice = _pickVoiceForNextArticle(activeVoice, nextVoices);
       }
-      if (_stopRequested || !mounted) break;
-      final nextArticle = widget.homeArticles[nextIndex];
-      await BookmarkStore.autoSaveOnOpen(nextArticle);
-      if (_stopRequested || !mounted) break;
-      setState(() {
-        _currentArticle = nextArticle;
-        _currentIndex = nextIndex;
-        _resolvedGist = nextArticle.gist;
-        _resolvedFullText = nextArticle.fullText;
-      });
-      if (_scrollController.hasClients) {
-        _scrollController.jumpTo(0);
-      }
-      unawaited(_loadPinnedState());
-      await _ensureFullArticleBody();
-      if (_stopRequested || !mounted) break;
-      final nextVoices = await _refreshPlayableVoices();
-      if (_stopRequested || !mounted) break;
-      activeVoice = _pickVoiceForNextArticle(activeVoice, nextVoices);
+    } finally {
+      await _setWakeLock(false);
+      if (mounted) setState(() => _isSpeaking = false);
     }
-    if (mounted) setState(() => _isSpeaking = false);
   }
 
   // === [19] ARTICLE DATE & TIME FORMATTER ===
@@ -1681,32 +1985,12 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     if (mounted) setState(() => _isPinned = next);
   }
   Future<void> _confirmRemoveBookmark() async {
-    final confirmed = await showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Remove Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
-        content: const Text('Do you want to permanently remove this news article from Bookmark?', style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, height: 1.45)),
-        actions: [
-          OutlinedButton(
-            style: OutlinedButton.styleFrom(foregroundColor: KiColors.tealTextSoft, side: const BorderSide(color: KiColors.goldAntique)),
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('No', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Yes', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) {
-      _stopRequested = true;
-      await _tts.stop();
-      await BookmarkStore.removePermanently(_currentArticle.id);
-      if (!mounted) return;
-      Navigator.of(context).popUntil((route) => route.isFirst);
-    }
+    _stopRequested = true;
+    unawaited(_setWakeLock(false));
+    await _tts.stop();
+    await BookmarkStore.removePermanently(_currentArticle.id);
+    if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
   }
   @override
   Widget build(BuildContext context) {
