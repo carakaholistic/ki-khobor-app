@@ -1318,7 +1318,7 @@ ElevatedButton(
               const SizedBox(height: 10),
               ListTile(
                 leading: const Icon(Icons.bookmarks_rounded, color: KiColors.goldBright),
-                title: const Text('Bookmark', style: TextStyle(color: KiColors.goldSoft, fontSize: 18, fontWeight: FontWeight.w600)),
+                title: const Text('Bookmarked', style: TextStyle(color: KiColors.goldSoft, fontSize: 18, fontWeight: FontWeight.w600)),
                 subtitle: const Text('Offline articles with 24h auto-clear & heart pinning to keep permanently!', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
                 onTap: () {
                   Navigator.of(context).pop();
@@ -1596,7 +1596,7 @@ class _BookmarksScreenState extends State<BookmarksScreen> {
     final isTvOrWide = MediaQuery.of(context).size.width >= 840;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Bookmark', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.w700)),
+        title: const Text('Bookmarked', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.w700)),
         bottom: PreferredSize(preferredSize: const Size.fromHeight(1.5), child: Container(height: 1.5, color: KiColors.goldAntique.withValues(alpha: 0.6))),
       ),
       body: _loading
@@ -1791,13 +1791,15 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
           verified.add({
             'name': name,
             'locale': locale,
-            'label': _formatVoiceLabel(name, locale, verified.length + 1),
             'score': _voiceQualityScore(name, locale).toString(),
           });
         }
       }
     } catch (_) {}
     verified.sort((a, b) => (int.tryParse(b['score'] ?? '0') ?? 0).compareTo(int.tryParse(a['score'] ?? '0') ?? 0));
+    for (var i = 0; i < verified.length; i++) {
+      verified[i]['label'] = _formatVoiceLabel(verified[i]['name'] ?? '', verified[i]['locale'] ?? '', i + 1);
+    }
     if (verified.isEmpty) {
       final fallbackCodes = targetLang == 'bn' ? ['bn-IN', 'bn-BD', 'bn'] : ['en-IN', 'en-GB', 'en-US'];
       for (final code in fallbackCodes) {
@@ -1806,7 +1808,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
           verified.add({
             'name': '',
             'locale': code,
-            'label': targetLang == 'bn' ? 'Active Bengali Voice ($code)' : 'Active Indian English Voice ($code)',
+            'label': _formatVoiceLabel('', code, 1),
           });
           break;
         }
@@ -1815,11 +1817,66 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     if (mounted) setState(() => _playableVoices = verified);
     return verified;
   }
+  String _formatLocaleVariant(String locale) {
+    final parts = locale.trim().replaceAll('_', '-').split('-');
+    final langCode = parts.isNotEmpty ? parts[0].toLowerCase() : '';
+    final regionCode = parts.length > 1 ? parts[1].toUpperCase() : '';
+    final langName = langCode == 'bn'
+        ? 'Bengali'
+        : (langCode == 'en' ? 'English' : langCode.toUpperCase());
+    const regions = {
+      'IN': 'India',
+      'AU': 'Australia',
+      'GB': 'UK',
+      'UK': 'UK',
+      'US': 'US',
+      'CA': 'Canada',
+      'IE': 'Ireland',
+      'NZ': 'New Zealand',
+      'SG': 'Singapore',
+      'ZA': 'South Africa',
+      'NG': 'Nigeria',
+      'PH': 'Philippines',
+      'KE': 'Kenya',
+      'BD': 'Bangladesh',
+    };
+    final regionName = regions[regionCode] ?? regionCode;
+    return regionName.isEmpty ? langName : '$langName $regionName';
+  }
   String _formatVoiceLabel(String rawName, String locale, int index) {
     final low = rawName.toLowerCase();
-    final gender = (low.contains('female') || low.contains('-f-') || low.contains('sfg') || low.contains('ind-f') || low.contains('bnf')) ? 'Female' : ((low.contains('male') || low.contains('-m-') || low.contains('ind-m') || low.contains('bnm')) ? 'Male' : 'Natural Voice $index');
-    final langTag = locale.toLowerCase().startsWith('bn') ? 'Bengali (India)' : 'Indian English';
-    return '$langTag — $gender ($rawName)';
+    final isFemale = low.contains('female') ||
+        low.contains('-f-') ||
+        low.contains('sfg') ||
+        low.contains('ind-f') ||
+        low.contains('bnf') ||
+        low.contains('bnx') ||
+        low.contains('ena') ||
+        low.contains('enc') ||
+        low.contains('afa') ||
+        low.contains('afc') ||
+        low.contains('gba') ||
+        low.contains('gbc') ||
+        low.contains('tpf') ||
+        low.contains('iob') ||
+        low.contains('woman');
+    final isMale = !isFemale &&
+        (low.contains('male') ||
+            low.contains('-m-') ||
+            low.contains('ind-m') ||
+            low.contains('bnm') ||
+            low.contains('end') ||
+            low.contains('ene') ||
+            low.contains('afb') ||
+            low.contains('afd') ||
+            low.contains('gbb') ||
+            low.contains('gbd') ||
+            low.contains('tpd') ||
+            low.contains('iom') ||
+            low.contains('man'));
+    final genderPrefix = isFemale ? 'Female ' : (isMale ? 'Male ' : '');
+    final langVariant = _formatLocaleVariant(locale);
+    return '${genderPrefix}Voice $index - $langVariant';
   }
   Future<void> _openAudioNewsPicker() async {
     if (_isSpeaking) {
@@ -1836,7 +1893,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
         builder: (ctx, setDialogState) => AlertDialog(
           title: Row(
             children: [
-              const Expanded(child: Text('Audio News — Active Voices', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold, fontSize: 18))),
+              const Expanded(child: Text('Active Voices', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold, fontSize: 18))),
               IconButton(
                 tooltip: 'Refresh Playable Voices',
                 icon: const Icon(Icons.refresh_rounded, color: KiColors.goldBright),
