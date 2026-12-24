@@ -815,6 +815,7 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
   bool _suggestionCheckedThisSession = false;
   bool _showUpdateBanner = false;
   String _latestApkUrl = kApkDownloadUrl;
+  Set<String> _bookmarkedIds = {};
   String get _selectedLanguageLabel => _selectedLanguage == 'bn' ? 'Bengali' : (_selectedLanguage == 'en' ? 'English' : 'All');
   String get _selectedSourceLabel => _selectedSource == 'all' ? 'All' : _selectedSource;
   List<String> get _availableSources {
@@ -857,8 +858,14 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
     _autoTimer?.cancel();
     super.dispose();
   }
+  Future<void> _refreshBookmarkedIds() async {
+    final items = await BookmarkStore.loadAndPurgeExpired();
+    if (mounted) {
+      setState(() => _bookmarkedIds = items.map((b) => b.article.id).toSet());
+    }
+  }
   Future<void> _initAndFetch() async {
-    await BookmarkStore.loadAndPurgeExpired();
+    await _refreshBookmarkedIds();
     await _loadCachedFeedFirst();
     await _fetchFeed(silent: _articles.isNotEmpty);
   }
@@ -917,17 +924,30 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
   }
   Future<void> _startBackgroundUpdate() async {
     setState(() => _showUpdateBanner = false);
-    final uri = Uri.parse(_latestApkUrl);
-    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(launched ? 'Downloading update in background — tap the file when finished to update without uninstalling.' : 'Could not open download link.'),
-          backgroundColor: KiColors.surfaceFocusTeal,
-          duration: const Duration(seconds: 4),
-        ),
-      );
+      var dialogOpen = true;
+      BuildContext? dlgCtx;
+      final popupFuture = showDialog<void>(
+        context: context,
+        barrierDismissible: true,
+        builder: (ctx) {
+          dlgCtx = ctx;
+          return const AlertDialog(
+            content: Text(
+              'You will be now redirected to download the latest update. Grant all permissions to the prompts for safely allowing latest app version update.',
+              style: TextStyle(color: KiColors.goldSoft, fontSize: 16, height: 1.45),
+            ),
+          );
+        },
+      ).then((_) => dialogOpen = false);
+      await Future<void>.delayed(const Duration(seconds: 7));
+      if (dialogOpen && dlgCtx != null && dlgCtx!.mounted) {
+        Navigator.of(dlgCtx!).pop();
+      }
+      await popupFuture;
     }
+    final uri = Uri.parse(_latestApkUrl);
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
   Future<void> _fetchFeed({bool silent = false}) async {
     if (!silent) {
@@ -1048,9 +1068,6 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
     if (accepted == true) {
       final err = await CustomPortalStore.addPortalUrl(url, existingDomains: _allKnownDomains);
       if (err == null && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('News portal added! Refreshing news feed...'), backgroundColor: KiColors.surfaceFocusTeal),
-        );
         await _fetchFeed();
       }
     } else if (accepted == false) {
@@ -1058,8 +1075,13 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
       await prefs.setStringList(kDismissedSuggestionsKey, dismissed);
     }
   }
-Future<void> _openArticle(NewsArticle article) async {
+  Future<void> _bookmarkArticle(NewsArticle article) async {
     await BookmarkStore.autoSaveOnOpen(article);
+    if (mounted) {
+      setState(() => _bookmarkedIds.add(article.id));
+    }
+  }
+  Future<void> _openArticle(NewsArticle article) async {
     if (!mounted) return;
     final visible = _filteredArticles;
     final idx = visible.indexWhere((a) => a.id == article.id);
@@ -1073,6 +1095,7 @@ Future<void> _openArticle(NewsArticle article) async {
         ),
       ),
     );
+    await _refreshBookmarkedIds();
   }
 
   // === [11] HAMBURGER MENU DIALOG: Filter News Language (All / Bengali / English) ===
@@ -1180,11 +1203,6 @@ String? errorMsg;
       }
       if (!ctx.mounted) return;
       Navigator.of(ctx).pop();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('News portal added! Refreshing news feed...'), backgroundColor: KiColors.surfaceFocusTeal),
-        );
-      }
       await _fetchFeed();
     }
     showDialog<void>(
@@ -1261,9 +1279,6 @@ ElevatedButton(
                 onPressed: () {
                   Clipboard.setData(const ClipboardData(text: kWebAppUrl));
                   Navigator.of(ctx).pop();
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Web App link copied!'), backgroundColor: KiColors.surfaceFocusTeal),
-                  );
                 },
                 icon: const Icon(Icons.copy_rounded, size: 18),
                 label: const Text('Copy Link', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -1278,11 +1293,6 @@ ElevatedButton(
                   final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
                   if (!launched) {
                     await Clipboard.setData(const ClipboardData(text: kApkDownloadUrl));
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('APK download link copied to clipboard!'), backgroundColor: KiColors.surfaceFocusTeal),
-                      );
-                    }
                   }
                   if (ctx.mounted) Navigator.of(ctx).pop();
                 },
@@ -1366,9 +1376,10 @@ ElevatedButton(
                 leading: const Icon(Icons.bookmarks_rounded, color: KiColors.goldBright),
                 title: const Text('Bookmarked', style: TextStyle(color: KiColors.goldSoft, fontSize: 18, fontWeight: FontWeight.w600)),
                 subtitle: const Text('Offline articles with 24h auto-clear & heart pinning to keep permanently!', style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13)),
-                onTap: () {
+                onTap: () async {
                   Navigator.of(context).pop();
-                  Navigator.of(context).push(MaterialPageRoute(builder: (_) => BookmarksScreen(homeArticles: _filteredArticles)));
+                  await Navigator.of(context).push(MaterialPageRoute(builder: (_) => BookmarksScreen(homeArticles: _filteredArticles)));
+                  await _refreshBookmarkedIds();
                 },
               ),
               const Divider(color: KiColors.borderTeal, indent: 16, endIndent: 16),
@@ -1487,7 +1498,13 @@ ElevatedButton(
         ),
       );
     }
-    return NewsSnippetCollection(articles: visibleArticles, isTvOrWide: isTvOrWide, onOpen: _openArticle);
+    return NewsSnippetCollection(
+      articles: visibleArticles,
+      isTvOrWide: isTvOrWide,
+      onOpen: _openArticle,
+      bookmarkedIds: _bookmarkedIds,
+      onBookmark: _bookmarkArticle,
+    );
   }
 }
 
@@ -1499,6 +1516,8 @@ class NewsSnippetCollection extends StatelessWidget {
   final Set<String> pinnedIds;
   final ValueChanged<NewsArticle>? onTogglePin;
   final ValueChanged<NewsArticle>? onRemoveBookmark;
+  final Set<String> bookmarkedIds;
+  final ValueChanged<NewsArticle>? onBookmark;
   const NewsSnippetCollection({
     super.key,
     required this.articles,
@@ -1507,6 +1526,8 @@ class NewsSnippetCollection extends StatelessWidget {
     this.pinnedIds = const {},
     this.onTogglePin,
     this.onRemoveBookmark,
+    this.bookmarkedIds = const {},
+    this.onBookmark,
   });
   @override
   Widget build(BuildContext context) {
@@ -1517,7 +1538,7 @@ class NewsSnippetCollection extends StatelessWidget {
           crossAxisCount: 2,
           crossAxisSpacing: 20,
           mainAxisSpacing: 18,
-          childAspectRatio: onRemoveBookmark != null ? 1.55 : 2.05,
+          childAspectRatio: (onRemoveBookmark != null || onBookmark != null) ? 1.55 : 2.05,
         ),
         itemCount: articles.length,
         itemBuilder: (_, i) => _buildSnippetCard(articles[i], true),
@@ -1532,6 +1553,7 @@ class NewsSnippetCollection extends StatelessWidget {
   }
   Widget _buildSnippetCard(NewsArticle article, bool isTv) {
     final isPinned = pinnedIds.contains(article.id);
+    final isBookmarked = bookmarkedIds.contains(article.id);
     return TvFocusableCard(
       onTap: () => onOpen(article),
       child: Padding(
@@ -1578,6 +1600,22 @@ class NewsSnippetCollection extends StatelessWidget {
                   onPressed: () => onRemoveBookmark!(article),
                   icon: const Icon(Icons.bookmark_remove_rounded, size: 19),
                   label: Text('Remove from bookmark', style: TextStyle(fontSize: isTv ? 15.5 : 14, fontWeight: FontWeight.w700)),
+                ),
+              ),
+            ],
+            if (onBookmark != null) ...[
+              const SizedBox(height: 12),
+              Center(
+                child: TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: isBookmarked ? KiColors.bgDeepTeal : KiColors.goldBright,
+                    backgroundColor: isBookmarked ? KiColors.goldBright : KiColors.bgDeepTeal,
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24), side: const BorderSide(color: KiColors.goldAntique, width: 1.2)),
+                  ),
+                  onPressed: () => onBookmark!(article),
+                  icon: Icon(isBookmarked ? Icons.bookmark_added_rounded : Icons.bookmark_add_rounded, size: 19),
+                  label: Text('Bookmark', style: TextStyle(fontSize: isTv ? 15.5 : 14, fontWeight: FontWeight.w700)),
                 ),
               ),
             ],
@@ -1697,6 +1735,8 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   late int _currentIndex;
   bool _isPinned = false;
   bool _isSpeaking = false;
+  bool _isPaused = false;
+  int _pauseEpoch = 0;
   bool _stopRequested = false;
   List _playableVoices = [];
   late String _resolvedGist;
@@ -1726,20 +1766,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
         _resolvedFullText = cleanedFetched;
         _resolvedGist = newGist;
       });
-      if (saveToBookmark) {
-        await BookmarkStore.autoSaveOnOpen(
-          NewsArticle(
-            id: targetArticle.id,
-            headline: targetArticle.headline,
-            source: targetArticle.source,
-            lang: isBn ? 'bn' : 'en',
-            publishedAt: targetArticle.publishedAt,
-            gist: newGist,
-            fullText: fetched,
-            canonicalUrl: targetArticle.canonicalUrl,
-          ),
-        );
-      }
+      // Bookmarks are added only via the Home screen "Bookmark" button.
     }
   }
   Future<void> _loadPinnedState() async {
@@ -1756,6 +1783,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   @override
   void dispose() {
     _stopRequested = true;
+    _isPaused = false;
     unawaited(_setWakeLock(false));
     _tts.stop();
     _scrollController.dispose();
@@ -1863,6 +1891,8 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
               ? (locLow.startsWith('bn') || locLow.contains('bengali'))
               : (locLow.startsWith('en-in') || locLow.startsWith('en_in') || locLow.startsWith('en-gb') || locLow.startsWith('en'));
           if (!isRelevant) continue;
+          final detectedGender = _detectVoiceGenderFromName(name);
+          if (detectedGender != 'male' && detectedGender != 'female') continue;
           if (!checkedLocales.containsKey(locale)) {
             final avail = await _tts.isLanguageAvailable(locale);
             checkedLocales[locale] = (avail == true || avail == 1);
@@ -1877,22 +1907,13 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
       }
     } catch (_) {}
     verified.sort((a, b) => (int.tryParse(b['score'] ?? '0') ?? 0).compareTo(int.tryParse(a['score'] ?? '0') ?? 0));
+    var maleCount = 0;
+    var femaleCount = 0;
     for (var i = 0; i < verified.length; i++) {
-      verified[i]['label'] = _formatVoiceLabel(verified[i]['name'] ?? '', verified[i]['locale'] ?? '', i + 1);
-    }
-    if (verified.isEmpty) {
-      final fallbackCodes = targetLang == 'bn' ? ['bn-IN', 'bn-BD', 'bn'] : ['en-IN', 'en-GB', 'en-US'];
-      for (final code in fallbackCodes) {
-        final avail = await _tts.isLanguageAvailable(code);
-        if (avail == true || avail == 1) {
-          verified.add({
-            'name': '',
-            'locale': code,
-            'label': _formatVoiceLabel('', code, 1),
-          });
-          break;
-        }
-      }
+      final rawName = verified[i]['name'] ?? '';
+      final detected = _detectVoiceGenderFromName(rawName);
+      final genderIndex = detected == 'male' ? ++maleCount : ++femaleCount;
+      verified[i]['label'] = _formatVoiceLabel(rawName, verified[i]['locale'] ?? '', genderIndex);
     }
     if (mounted) setState(() => _playableVoices = verified);
     return verified;
@@ -1931,9 +1952,15 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   }
   Future<void> _openAudioNewsPicker() async {
     if (_isSpeaking) {
-      _stopRequested = true;
-      await _tts.stop();
-      if (mounted) setState(() => _isSpeaking = false);
+      if (_isPaused) {
+        if (mounted) setState(() => _isPaused = false);
+        await _setWakeLock(true);
+      } else {
+        _pauseEpoch++;
+        if (mounted) setState(() => _isPaused = true);
+        await _tts.stop();
+        await _setWakeLock(false);
+      }
       return;
     }
     var voices = await _refreshPlayableVoices();
@@ -1971,7 +1998,6 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
                       return ListTile(
                         leading: const Icon(Icons.record_voice_over_rounded, color: KiColors.goldBright),
                         title: Text(v['label'] ?? v['name']!, style: const TextStyle(color: KiColors.goldSoft, fontWeight: FontWeight.w600, fontSize: 15)),
-                        subtitle: Text('Active & Ready • ${v['locale']}', style: const TextStyle(color: KiColors.tealTextSoft, fontSize: 12.5)),
                         onTap: () async {
                           Navigator.of(ctx).pop();
                           await _speakArticleInChunks(v);
@@ -2005,9 +2031,15 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   }
   Future<void> _speakArticleInChunks(Map<String, String> initialVoice) async {
     _stopRequested = false;
+    _isPaused = false;
     await _tts.stop();
     await _setWakeLock(true);
-    if (mounted) setState(() => _isSpeaking = true);
+    if (mounted) {
+      setState(() {
+        _isSpeaking = true;
+        _isPaused = false;
+      });
+    }
     var activeVoice = initialVoice;
     try {
       while (mounted && !_stopRequested) {
@@ -2020,21 +2052,30 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
         await _tts.setPitch(1.0);
         final chunks = _splitIntoSpeakableChunks('${_currentArticle.headline}। $_resolvedFullText');
         var completedAll = true;
-        for (final chunk in chunks) {
+        var chunkIdx = 0;
+        while (chunkIdx < chunks.length) {
           if (_stopRequested || !mounted) {
             completedAll = false;
             break;
           }
-          final result = await _tts.speak(chunk);
-          if (result != 1 && !kIsWeb) {
+          if (_isPaused) {
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+            continue;
+          }
+          final epoch = _pauseEpoch;
+          final result = await _tts.speak(chunks[chunkIdx]);
+          if (_stopRequested || !mounted) {
             completedAll = false;
-            if (mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Selected voice could not play. Tap Refresh inside Audio News to pick another active voice.'), backgroundColor: KiColors.surfaceFocusTeal),
-              );
-            }
             break;
           }
+          if (_isPaused || _pauseEpoch != epoch) {
+            continue;
+          }
+          if (result != 1 && !kIsWeb) {
+            completedAll = false;
+            break;
+          }
+          chunkIdx++;
         }
         if (!completedAll || _stopRequested || !mounted) break;
         final int nextIndex;
@@ -2045,10 +2086,19 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
           nextIndex = _currentIndex - 1;
           if (nextIndex < 0 || nextIndex >= widget.homeArticles.length) break;
         }
-        final waitUntil = DateTime.now().add(const Duration(seconds: 5));
-        while (DateTime.now().isBefore(waitUntil)) {
+        var remainingWaitMs = 5000;
+        var lastTick = DateTime.now();
+        while (remainingWaitMs > 0) {
           if (_stopRequested || !mounted) break;
+          if (_isPaused) {
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+            lastTick = DateTime.now();
+            continue;
+          }
           await Future<void>.delayed(const Duration(milliseconds: 250));
+          final now = DateTime.now();
+          remainingWaitMs -= now.difference(lastTick).inMilliseconds;
+          lastTick = now;
         }
         if (_stopRequested || !mounted) break;
         final nextArticle = widget.homeArticles[nextIndex];
@@ -2070,7 +2120,12 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
       }
     } finally {
       await _setWakeLock(false);
-      if (mounted) setState(() => _isSpeaking = false);
+      if (mounted) {
+        setState(() {
+          _isSpeaking = false;
+          _isPaused = false;
+        });
+      }
     }
   }
 
@@ -2119,8 +2174,8 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
               ),
               onPressed: _openAudioNewsPicker,
-              icon: Icon(_isSpeaking ? Icons.stop_circle_rounded : Icons.volume_up_rounded, size: 20),
-              label: Text(_isSpeaking ? 'Stop Audio' : 'Read News For Me', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
+              icon: Icon(_isSpeaking ? (_isPaused ? Icons.play_circle_rounded : Icons.pause_circle_rounded) : Icons.volume_up_rounded, size: 20),
+              label: Text(_isSpeaking ? 'Pause Audio' : 'Read News For Me', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
             ),
           ],
         ),
