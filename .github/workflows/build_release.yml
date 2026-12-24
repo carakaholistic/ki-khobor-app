@@ -32,6 +32,42 @@ jobs:
           channel: "stable"
           cache: true
 
+      - name: Cache Gradle dependencies to avoid Maven Central rate limits
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/pubspec.yaml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Configure Google Maven Central mirror for Gradle
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'GRADLE' > ~/.gradle/init.d/maven-mirror.gradle
+          allprojects {
+              buildscript {
+                  repositories {
+                      maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                  }
+              }
+              repositories {
+                  maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+              }
+          }
+          settingsEvaluated { settings ->
+              settings.pluginManagement {
+                  repositories {
+                      maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                      google()
+                      gradlePluginPortal()
+                      mavenCentral()
+                  }
+              }
+          }
+          GRADLE
+
       - name: Generate Android & Web platform files + Custom Teal/Gold App Icons
         run: |
           MAIN_FILE=$(find . -maxdepth 4 -name "main.dart" | head -n 1)
@@ -139,7 +175,18 @@ jobs:
         run: flutter pub get
 
       - name: Build universal Android Phone + Android TV APK
-        run: flutter build apk --release --dart-define=APP_BUILD_NUMBER=${{ github.run_number }} --dart-define=PORTAL_SYNC_URL=${{ secrets.PORTAL_SYNC_URL }}
+        run: |
+          for attempt in 1 2 3; do
+            echo "APK build attempt $attempt of 3..."
+            if flutter build apk --release --dart-define=APP_BUILD_NUMBER=${{ github.run_number }} --dart-define=PORTAL_SYNC_URL=${{ secrets.PORTAL_SYNC_URL }}; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Build failed (likely transient Maven/network limit). Waiting 20s before retry..."
+              sleep 20
+            fi
+          done
+          exit 1
 
       - name: Sign APK with permanent keystore for seamless updates
         env:
