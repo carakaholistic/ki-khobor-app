@@ -599,6 +599,52 @@ class CustomPortalStore {
       return '';
     }
   }
+  static String cleanArticleBodyText(String rawText) {
+    if (rawText.trim().isEmpty) return '';
+    final normalized = rawText.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    final dropLineRe = RegExp(
+      r'^\s*(?:'
+      r'আরও\s*প[ড়ড়]ুন|আরো\s*প[ড়ড়]ুন|এটাও\s*প[ড়ড়]ুন|সম্পর্কিত\s*(?:খবর|প্রতিবেদন)|সংশ্লিষ্ট\s*খবর|'
+      r'দেখুন\s*ভিডিও|ভিডিও\s*দেখুন|ফলো\s*করুন|শেয়?ার\s*করুন|সাবস্ক্রাইব\s*করুন|'
+      r'আমাদের\s*হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ\s*চ্যানেল|গুগল\s*নিউজ|প্রতিবেদনটি\s*শেয়?ার|'
+      r'নিজস্ব\s*(?:সংবাদদাতা|প্রতিবেদন)|ওয়ে?ব\s*ডেস্ক|প্রকাশিত\s*[:ঃ-]|আপডেট\s*[:ঃ-]|প্রকাশের\s*সময়|'
+      r'read\s*more|read\s*also|also\s*read|related\s*(?:news|stories|articles)|must\s*read|'
+      r'recommended|trending\s*now|watch\s*(?:video|now|here)|follow\s*us|join\s*our\s*whatsapp|'
+      r'download\s*(?:the|our)\s*app|click\s*here|tap\s*here|share\s*(?:this|on)|subscribe\s*now|'
+      r'sign\s*up\s*for|get\s*the\s*latest|stay\s*updated|advertisement|sponsored|disclaimer\s*:|'
+      r'tags\s*:|topics\s*:|first\s*published|last\s*updated|updated\s*(?:on|:)|published\s*(?:on|by|:)|'
+      r'posted\s*(?:on|by|:)|written\s*by|edited\s*by|reported\s*by|by\s+staff\s+reporter|'
+      r'our\s+bureau|special\s+correspondent|express\s+news\s+service|ht\s+correspondent|tnn\b'
+      r')\b',
+      caseSensitive: false,
+    );
+    final pureDateLineRe = RegExp(
+      r'^\s*(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?'
+      r'(?:\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|'
+      r'(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}|'
+      r'\d{4}-\d{2}-\d{2})'
+      r'(?:[\s,|•-]+\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\s*(?:ist|utc|gmt)?)?\s*$',
+      caseSensitive: false,
+    );
+    final inlineNoiseRe = RegExp(
+      r'(?:\s*(?:[-–—|•:]\s*)?(?:'
+      r'আরও\s*প[ড়ড়]ুন\s*[:ঃ-]?|আরো\s*প[ড়ড়]ুন\s*[:ঃ-]?|এটাও\s*প[ড়ড়]ুন\s*[:ঃ-]?|'
+      r'read\s*more\s*:?|also\s*read\s*:?|read\s*also\s*:?|published\s*by\s*:?|'
+      r'first\s*published\s*:?|last\s*updated\s*:?|updated\s*on\s*:?|published\s*on\s*:?'
+      r'))',
+      caseSensitive: false,
+    );
+    final cleanedParagraphs = <String>[];
+    for (final rawLine in normalized.split('\n')) {
+      var line = rawLine.trim();
+      if (line.isEmpty) continue;
+      if (dropLineRe.hasMatch(line) || pureDateLineRe.hasMatch(line)) continue;
+      line = line.replaceAll(inlineNoiseRe, ' ').replaceAll(RegExp(r'[ \t]{2,}'), ' ').trim();
+      if (line.isEmpty) continue;
+      cleanedParagraphs.add(line);
+    }
+    return cleanedParagraphs.isEmpty ? rawText.trim() : cleanedParagraphs.join('\n\n');
+  }
   static String buildCleanGist(String body, String headline, bool isBn) {
     final flat = body.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (flat.isEmpty) return headline;
@@ -1661,7 +1707,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     _currentArticle = widget.article;
     _currentIndex = widget.currentIndex;
     _resolvedGist = _currentArticle.gist;
-    _resolvedFullText = _currentArticle.fullText;
+    _resolvedFullText = CustomPortalStore.cleanArticleBodyText(_currentArticle.fullText);
     _loadPinnedState();
     _ensureFullArticleBody();
     _initTts();
@@ -1675,8 +1721,9 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     if (fetched.length > current.length && mounted && _currentArticle.id == targetArticle.id) {
       final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('${targetArticle.headline} $fetched');
       final newGist = CustomPortalStore.buildCleanGist(fetched, targetArticle.headline, isBn);
+      final cleanedFetched = CustomPortalStore.cleanArticleBodyText(fetched);
       setState(() {
-        _resolvedFullText = fetched;
+        _resolvedFullText = cleanedFetched;
         _resolvedGist = newGist;
       });
       if (saveToBookmark) {
@@ -1716,12 +1763,45 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   }
 
   // === [18] AUDIO NEWS (TTS): Natural Indian Voices (bn-IN / en-IN), Active Filter & Chunked Playback ===
+  String _detectVoiceGenderFromName(String rawName, {String label = ''}) {
+    final text = '$rawName $label'.toLowerCase();
+    const femaleTokens = [
+      'female', '-f-', 'woman',
+      // Bengali (bn-IN / bn-BD)
+      'bn-in-language', 'bnf', 'bnx', 'bnc', 'ban',
+      // English India (en-IN)
+      'en-in-language', 'ind-f', 'ena', 'enc', 'ahp', 'ahq', 'heera', 'kalpana', 'veena', 'aditi', 'raveena', 'kajal', 'neerja',
+      // English Australia (en-AU)
+      'en-au-language', 'afa', 'afc', 'afh', 'aua', 'auc',
+      // English UK (en-GB)
+      'en-gb-language', 'fis', 'gba', 'gbc', 'gbg',
+      // English US / Other (en-US / en-NG / etc.)
+      'en-us-language', 'sfg', 'tpf', 'iob', 'iog', 'tpc', 'esd',
+    ];
+    const maleTokens = [
+      'male', '-m-', 'man',
+      // Bengali (bn-IN / bn-BD)
+      'bn-bd-language', 'bin', 'bnm', 'bnd', 'bna',
+      // English India (en-IN)
+      'ind-m', 'end', 'ene', 'ahd', 'ahe', 'ravi', 'hemant', 'prabhat',
+      // English Australia (en-AU)
+      'afb', 'afd', 'aub', 'aud',
+      // English UK (en-GB)
+      'gbb', 'gbd', 'rjs',
+      // English US / Other (en-US)
+      'iol', 'iom', 'tpd', 'tpe', 'sfb',
+    ];
+    for (final tok in femaleTokens) {
+      if (text.contains(tok)) return 'female';
+    }
+    for (final tok in maleTokens) {
+      if (text.contains(tok)) return 'male';
+    }
+    return '';
+  }
   String _detectVoiceGender(Map? voice) {
     if (voice == null) return '';
-    final text = '${voice['name'] ?? ''} ${voice['label'] ?? ''}'.toLowerCase();
-    if (text.contains('female') || text.contains('-f-') || text.contains('sfg') || text.contains('ind-f') || text.contains('bnf') || text.contains('woman')) return 'female';
-    if (text.contains('male') || text.contains('-m-') || text.contains('ind-m') || text.contains('bnm') || text.contains('man')) return 'male';
-    return '';
+    return _detectVoiceGenderFromName((voice['name'] ?? '').toString(), label: (voice['label'] ?? '').toString());
   }
   Map<String, String> _pickVoiceForNextArticle(Map<String, String>? prevVoice, List<Map<String, String>> voices) {
     final prevName = (prevVoice?['name'] ?? '').trim();
@@ -1844,37 +1924,8 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     return regionName.isEmpty ? langName : '$langName $regionName';
   }
   String _formatVoiceLabel(String rawName, String locale, int index) {
-    final low = rawName.toLowerCase();
-    final isFemale = low.contains('female') ||
-        low.contains('-f-') ||
-        low.contains('sfg') ||
-        low.contains('ind-f') ||
-        low.contains('bnf') ||
-        low.contains('bnx') ||
-        low.contains('ena') ||
-        low.contains('enc') ||
-        low.contains('afa') ||
-        low.contains('afc') ||
-        low.contains('gba') ||
-        low.contains('gbc') ||
-        low.contains('tpf') ||
-        low.contains('iob') ||
-        low.contains('woman');
-    final isMale = !isFemale &&
-        (low.contains('male') ||
-            low.contains('-m-') ||
-            low.contains('ind-m') ||
-            low.contains('bnm') ||
-            low.contains('end') ||
-            low.contains('ene') ||
-            low.contains('afb') ||
-            low.contains('afd') ||
-            low.contains('gbb') ||
-            low.contains('gbd') ||
-            low.contains('tpd') ||
-            low.contains('iom') ||
-            low.contains('man'));
-    final genderPrefix = isFemale ? 'Female ' : (isMale ? 'Male ' : '');
+    final detected = _detectVoiceGenderFromName(rawName);
+    final genderPrefix = detected == 'female' ? 'Female ' : (detected == 'male' ? 'Male ' : '');
     final langVariant = _formatLocaleVariant(locale);
     return '${genderPrefix}Voice $index - $langVariant';
   }
@@ -2005,7 +2056,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
           _currentArticle = nextArticle;
           _currentIndex = nextIndex;
           _resolvedGist = nextArticle.gist;
-          _resolvedFullText = nextArticle.fullText;
+          _resolvedFullText = CustomPortalStore.cleanArticleBodyText(nextArticle.fullText);
         });
         if (_scrollController.hasClients) {
           _scrollController.jumpTo(0);
