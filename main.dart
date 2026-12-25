@@ -120,7 +120,7 @@ class BookmarkRecord {
       );
 }
 
-// === [06] OFFLINE BOOKMARK STORAGE: Auto-Save, 24-Hour Expiry, Heart Pin & Permanent Delete ===
+// === [06] OFFLINE BOOKMARK STORAGE: Manual Save, 24-Hour Expiry, Heart Pin & Permanent Delete ===
 class BookmarkStore {
   static Future<List<BookmarkRecord>> loadAndPurgeExpired() async {
     final prefs = await SharedPreferences.getInstance();
@@ -143,7 +143,7 @@ class BookmarkStore {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(kBookmarksKey, jsonEncode(list.map((e) => e.toJson()).toList()));
   }
-  static Future<BookmarkRecord> autoSaveOnOpen(NewsArticle article) async {
+  static Future<BookmarkRecord> saveBookmark(NewsArticle article) async {
     final list = await loadAndPurgeExpired();
     final idx = list.indexWhere((b) => b.article.id == article.id);
     if (idx >= 0) return list[idx];
@@ -599,51 +599,131 @@ class CustomPortalStore {
       return '';
     }
   }
-  static String cleanArticleBodyText(String rawText) {
+  static const Set<String> _enStopWords = {
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'are', 'was', 'were',
+    'has', 'have', 'had', 'not', 'but', 'its', 'into', 'over', 'after', 'about',
+    'will', 'can', 'new', 'says', 'said', 'more', 'also', 'been', 'being',
+    'their', 'there', 'they', 'them', 'what', 'when', 'where', 'which', 'while',
+    'who', 'why', 'how', 'all', 'any', 'our', 'out', 'you', 'your', 'his', 'her',
+    'she', 'him', 'one', 'two', 'may', 'now', 'than', 'then', 'just', 'like',
+    'very', 'some', 'such', 'only', 'other', 'onto', 'upon', 'under', 'amid',
+  };
+  static const Set<String> _bnStopWords = {
+    'এবং', 'করে', 'করা', 'করেছে', 'করেছেন', 'থেকে', 'জন্য', 'হয়েছে', 'হয়েছে',
+    'হয়', 'হয়', 'হবে', 'নিয়ে', 'নিয়ে', 'কিন্তু', 'তবে', 'যদি', 'আর', 'এই', 'সেই',
+    'একটি', 'এক', 'তার', 'তাদের', 'বলে', 'বলেন', 'জানিয়েছেন', 'জানিয়েছেন', 'জানানো',
+    'তাঁর', 'তাঁদের', 'ওই', 'এখন', 'পরে', 'আগে', 'মধ্যে', 'সাথে', 'সঙ্গে', 'দিয়ে',
+    'দিয়ে', 'নেই', 'নয়', 'নয়', 'কী', 'কি', 'কে', 'কেন', 'যেন', 'সব', 'কিছু',
+    'অনেক', 'বেশি', 'কম', 'থাকে', 'থাকেন', 'বলেছেন', 'হল', 'হলো', 'ছিল', 'ছিলেন',
+  };
+  static Set<String> _extractMeaningfulTokens(String text) {
+    final tokens = <String>{};
+    for (final m in RegExp(r'[a-zA-Z0-9]{3,}').allMatches(text.toLowerCase())) {
+      final w = m.group(0)!;
+      if (!_enStopWords.contains(w)) tokens.add(w);
+    }
+    for (final m in RegExp(r'[\u0980-\u09FF]{2,}').allMatches(text)) {
+      final w = m.group(0)!;
+      if (!_bnStopWords.contains(w)) tokens.add(w);
+    }
+    return tokens;
+  }
+  static bool _tokensOverlap(Set<String> a, Set<String> b) {
+    if (a.isEmpty || b.isEmpty) return false;
+    for (final t in a) {
+      if (b.contains(t)) return true;
+      final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch(t);
+      final stemLen = isBn ? 3 : 4;
+      if (t.length >= stemLen) {
+        final stem = t.substring(0, stemLen);
+        for (final u in b) {
+          if (u.length >= stemLen && u.startsWith(stem)) return true;
+        }
+      }
+    }
+    return false;
+  }
+  static bool _isPublicationOrChromeSegment(String seg, {String source = ''}) {
+    final s = seg.trim();
+    if (s.isEmpty) return true;
+    final low = s.toLowerCase();
+    if (source.trim().isNotEmpty && low == source.trim().toLowerCase()) return true;
+    if (RegExp(r'https?://|www\.|@[a-z0-9_]+|#[a-z0-9_\u0980-\u09FF]+|©|all rights reserved', caseSensitive: false).hasMatch(s)) {
+      return true;
+    }
+    // Standalone date/time/timezone/publication metadata lines
+    final hasTimeOrZone = RegExp(r'\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm|ist|utc|gmt)?\b|(?:\bist\b|\butc\b|\bgmt\b)|[০-৯]{1,2}:[০-৯]{2}', caseSensitive: false).hasMatch(s);
+    final hasDatePattern = RegExp(
+      r'\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4})\b',
+      caseSensitive: false,
+    ).hasMatch(s);
+    if ((hasTimeOrZone || hasDatePattern) && s.length < 130) return true;
+    // Publication metadata / byline / desk / credit prefixes
+    if (RegExp(
+      r'^\s*(?:(?:first\s+)?published|last\s+updated|updated|posted|written|edited|reported|compiled|curated|credits?|photo|image|video|source|courtesy|tags?|topics?|category|by\s+[a-z]|our\s+bureau|special\s+correspondent|staff\s+reporter|news\s+desk|web\s+desk|নিজস্ব\s*(?:সংবাদদাতা|প্রতিবেদন)|ওয়ে?ব\s*ডেস্ক|প্রকাশিত|আপডেট|প্রকাশের\s*সময়|প্রকাশের\s*সময়|ছবি\s*[:ঃ-]|সূত্র\s*[:ঃ-])',
+      caseSensitive: false,
+    ).hasMatch(s) && s.length < 180) {
+      return true;
+    }
+    // Promotional, follow, share, subscribe, app-download, or cross-link prompts
+    if (RegExp(
+      r'(?:\b(?:follow\s+us|share\s+(?:this|the|on)|subscribe|sign\s+up|join\s+our|download\s+(?:the|our)\s+app|click\s+here|tap\s+here|whatsapp\s+channel|telegram\s+channel|google\s+news|facebook|instagram|twitter|youtube|newsletter|advertisement|sponsored|must\s+read|read\s+(?:more|also)|also\s+read|related\s+(?:news|stories|articles)|trending\s+now|watch\s+(?:video|now|here)|stay\s+updated|get\s+the\s+latest|comment\s+below)\b|আরও\s*প[ড়ড়]ুন|আরো\s*প[ড়ড়]ুন|এটাও\s*প[ড়ড়]ুন|ফলো\s*করুন|শেয়?ার\s*করুন|সাবস্ক্রাইব|হোয়াটসঅ্যাপ\s*চ্যানেল|টেলিগ্রাম|গুগল\s*নিউজ|ভিডিও\s*দেখুন|দেখুন\s*ভিডিও|সম্পর্কিত\s*(?:খবর|প্রতিবেদন)|সংশ্লিষ্ট\s*খবর)',
+      caseSensitive: false,
+    ).hasMatch(s) && s.length < 220) {
+      return true;
+    }
+    // Pipe/bullet navigation menus or tag lists
+    if (RegExp(r'[|•]{2,}').hasMatch(s) && s.length < 160) return true;
+    return false;
+  }
+  static String cleanArticleBodyText(String rawText, {String headline = '', String source = ''}) {
     if (rawText.trim().isEmpty) return '';
     final normalized = rawText.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-    final dropLineRe = RegExp(
-      r'^\s*(?:'
-      r'আরও\s*প[ড়ড়]ুন|আরো\s*প[ড়ড়]ুন|এটাও\s*প[ড়ড়]ুন|সম্পর্কিত\s*(?:খবর|প্রতিবেদন)|সংশ্লিষ্ট\s*খবর|'
-      r'দেখুন\s*ভিডিও|ভিডিও\s*দেখুন|ফলো\s*করুন|শেয়?ার\s*করুন|সাবস্ক্রাইব\s*করুন|'
-      r'আমাদের\s*হোয়াটসঅ্যাপ|হোয়াটসঅ্যাপ\s*চ্যানেল|গুগল\s*নিউজ|প্রতিবেদনটি\s*শেয়?ার|'
-      r'নিজস্ব\s*(?:সংবাদদাতা|প্রতিবেদন)|ওয়ে?ব\s*ডেস্ক|প্রকাশিত\s*[:ঃ-]|আপডেট\s*[:ঃ-]|প্রকাশের\s*সময়|'
-      r'read\s*more|read\s*also|also\s*read|related\s*(?:news|stories|articles)|must\s*read|'
-      r'recommended|trending\s*now|watch\s*(?:video|now|here)|follow\s*us|join\s*our\s*whatsapp|'
-      r'download\s*(?:the|our)\s*app|click\s*here|tap\s*here|share\s*(?:this|on)|subscribe\s*now|'
-      r'sign\s*up\s*for|get\s*the\s*latest|stay\s*updated|advertisement|sponsored|disclaimer\s*:|'
-      r'tags\s*:|topics\s*:|first\s*published|last\s*updated|updated\s*(?:on|:)|published\s*(?:on|by|:)|'
-      r'posted\s*(?:on|by|:)|written\s*by|edited\s*by|reported\s*by|by\s+staff\s+reporter|'
-      r'our\s+bureau|special\s+correspondent|express\s+news\s+service|ht\s+correspondent|tnn\b'
-      r')\b',
-      caseSensitive: false,
-    );
-    final pureDateLineRe = RegExp(
-      r'^\s*(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?'
-      r'(?:\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|'
-      r'(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}|'
-      r'\d{4}-\d{2}-\d{2})'
-      r'(?:[\s,|•-]+\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\s*(?:ist|utc|gmt)?)?\s*$',
-      caseSensitive: false,
-    );
-    final inlineNoiseRe = RegExp(
-      r'(?:\s*(?:[-–—|•:]\s*)?(?:'
-      r'আরও\s*প[ড়ড়]ুন\s*[:ঃ-]?|আরো\s*প[ড়ড়]ুন\s*[:ঃ-]?|এটাও\s*প[ড়ড়]ুন\s*[:ঃ-]?|'
-      r'read\s*more\s*:?|also\s*read\s*:?|read\s*also\s*:?|published\s*by\s*:?|'
-      r'first\s*published\s*:?|last\s*updated\s*:?|updated\s*on\s*:?|published\s*on\s*:?'
-      r'))',
-      caseSensitive: false,
-    );
-    final cleanedParagraphs = <String>[];
+    // Step 1: Strip publication/metadata/follow/share sentences within each paragraph
+    final candidateParas = <String>[];
     for (final rawLine in normalized.split('\n')) {
-      var line = rawLine.trim();
-      if (line.isEmpty) continue;
-      if (dropLineRe.hasMatch(line) || pureDateLineRe.hasMatch(line)) continue;
-      line = line.replaceAll(inlineNoiseRe, ' ').replaceAll(RegExp(r'[ \t]{2,}'), ' ').trim();
-      if (line.isEmpty) continue;
-      cleanedParagraphs.add(line);
+      final trimmed = rawLine.trim();
+      if (trimmed.isEmpty) continue;
+      if (_isPublicationOrChromeSegment(trimmed, source: source)) continue;
+      final parts = trimmed.split(RegExp(r'(?<=[।.!?])\s+'));
+      final keptParts = <String>[];
+      for (final p in parts) {
+        final seg = p.trim();
+        if (seg.isEmpty) continue;
+        if (_isPublicationOrChromeSegment(seg, source: source)) continue;
+        keptParts.add(seg);
+      }
+      final joined = keptParts.join(' ').replaceAll(RegExp(r'[ \t]{2,}'), ' ').trim();
+      if (joined.isNotEmpty) candidateParas.add(joined);
     }
-    return cleanedParagraphs.isEmpty ? rawText.trim() : cleanedParagraphs.join('\n\n');
+    if (candidateParas.isEmpty) return '';
+    // Step 2: Relevance coherence filter against caption and core narrative paragraphs
+    final captionTokens = _extractMeaningfulTokens(headline);
+    final coreTokens = <String>{...captionTokens};
+    for (final p in candidateParas) {
+      if (p.length >= 90) coreTokens.addAll(_extractMeaningfulTokens(p));
+    }
+    final cleanedParagraphs = <String>[];
+    for (var i = 0; i < candidateParas.length; i++) {
+      final p = candidateParas[i];
+      final isEdge = (i == 0 || i == candidateParas.length - 1);
+      final hasSentenceEnd = RegExp(r'[।.!?]$').hasMatch(p);
+      final pTokens = _extractMeaningfulTokens(p);
+      // Drop short stray/unrelated phrases that bear no meaning to caption or story
+      if (coreTokens.isNotEmpty && p.length < 110 && (!_tokensOverlap(pTokens, coreTokens))) {
+        if (isEdge || !hasSentenceEnd || p.length < 65) continue;
+      }
+      cleanedParagraphs.add(p);
+    }
+    return cleanedParagraphs.isEmpty ? candidateParas.join('\n\n') : cleanedParagraphs.join('\n\n');
+  }
+  static bool hasHeadlineBodyRelevance(NewsArticle article) {
+    final cleanedBody = cleanArticleBodyText(article.fullText, headline: article.headline, source: article.source);
+    if (cleanedBody.trim().isEmpty) return false;
+    final headlineTokens = _extractMeaningfulTokens(article.headline);
+    if (headlineTokens.isEmpty) return true;
+    final bodyTokens = _extractMeaningfulTokens(cleanedBody);
+    return _tokensOverlap(headlineTokens, bodyTokens);
   }
   static String buildCleanGist(String body, String headline, bool isBn) {
     final flat = body.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -843,7 +923,8 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
     return _articles.where((a) {
       final langOk = _selectedLanguage == 'all' || a.lang == _selectedLanguage;
       final sourceOk = _selectedSource == 'all' || a.source.trim().toLowerCase() == _selectedSource.trim().toLowerCase();
-      return langOk && sourceOk;
+      final bodyOk = CustomPortalStore.hasHeadlineBodyRelevance(a);
+      return langOk && sourceOk && bodyOk;
     }).toList();
   }
   @override
@@ -1076,7 +1157,7 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
     }
   }
   Future<void> _bookmarkArticle(NewsArticle article) async {
-    await BookmarkStore.autoSaveOnOpen(article);
+    await BookmarkStore.saveBookmark(article);
     if (mounted) {
       setState(() => _bookmarkedIds.add(article.id));
     }
@@ -1428,23 +1509,39 @@ ElevatedButton(
                 ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    const Text('UPDATE AVAILABLE!', style: TextStyle(color: KiColors.goldBright, fontSize: 15.5, fontWeight: FontWeight.w800, letterSpacing: 0.5)),
+                    const Text(
+                      'UPDATE AVAILABLE!',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: KiColors.goldBright, fontSize: 15.5, fontWeight: FontWeight.w800, letterSpacing: 0.5),
+                    ),
                     const SizedBox(height: 4),
-                    const Text('A new version of this app is now ready, while you use this version. Would you like to update?', style: TextStyle(color: KiColors.goldSoft, fontSize: 14, height: 1.35)),
+                    const Text(
+                      'A new version of this app is now ready.\nWhile using this version, would you like to update?',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: KiColors.goldSoft, fontSize: 14, height: 1.35),
+                    ),
                     const SizedBox(height: 10),
                     Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         OutlinedButton(
-                          style: OutlinedButton.styleFrom(foregroundColor: KiColors.tealTextSoft, side: const BorderSide(color: KiColors.goldAntique)),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: KiColors.tealTextSoft,
+                            side: const BorderSide(color: KiColors.goldAntique),
+                            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 10),
+                          ),
                           onPressed: () => setState(() => _showUpdateBanner = false),
                           child: const Text('No', style: TextStyle(fontWeight: FontWeight.w600)),
                         ),
-                        const SizedBox(width: 10),
+                        const SizedBox(width: 12),
                         ElevatedButton(
-                          style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: KiColors.goldBright,
+                            foregroundColor: KiColors.bgDeepTeal,
+                            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
+                          ),
                           onPressed: _startBackgroundUpdate,
                           child: const Text('Yes', style: TextStyle(fontWeight: FontWeight.bold)),
                         ),
@@ -1538,7 +1635,7 @@ class NewsSnippetCollection extends StatelessWidget {
           crossAxisCount: 2,
           crossAxisSpacing: 20,
           mainAxisSpacing: 18,
-          childAspectRatio: (onRemoveBookmark != null || onBookmark != null) ? 1.55 : 2.05,
+          childAspectRatio: onRemoveBookmark != null ? 1.55 : 2.05,
         ),
         itemCount: articles.length,
         itemBuilder: (_, i) => _buildSnippetCard(articles[i], true),
@@ -1565,16 +1662,34 @@ class NewsSnippetCollection extends StatelessWidget {
             Text(article.headline, maxLines: isTv ? 2 : 3, overflow: TextOverflow.ellipsis, style: TextStyle(color: KiColors.goldSoft, fontSize: isTv ? 21 : 18, fontWeight: FontWeight.w700, height: 1.32)),
             const SizedBox(height: 8),
             Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Flexible(
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                     decoration: BoxDecoration(color: KiColors.bgDeepTeal, borderRadius: BorderRadius.circular(6), border: Border.all(color: KiColors.goldAntique, width: 1)),
                     child: Text(article.source, overflow: TextOverflow.ellipsis, style: TextStyle(color: KiColors.goldBright, fontSize: isTv ? 13.5 : 12.5, fontWeight: FontWeight.w600)),
                   ),
                 ),
+                if (onBookmark != null) ...[
+                  const SizedBox(width: 8),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: isBookmarked ? KiColors.bgDeepTeal : KiColors.goldBright,
+                      backgroundColor: isBookmarked ? KiColors.goldBright : KiColors.bgDeepTeal,
+                      padding: EdgeInsets.symmetric(horizontal: isTv ? 12 : 10, vertical: isTv ? 6 : 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18), side: const BorderSide(color: KiColors.goldAntique, width: 1.1)),
+                    ),
+                    onPressed: () => onBookmark!(article),
+                    icon: Icon(isBookmarked ? Icons.bookmark_added_rounded : Icons.bookmark_add_rounded, size: isTv ? 17 : 15.5),
+                    label: Text('Bookmark', style: TextStyle(fontSize: isTv ? 13.5 : 12.5, fontWeight: FontWeight.w700)),
+                  ),
+                ],
                 if (onTogglePin != null) ...[
-                  const Spacer(),
+                  const SizedBox(width: 8),
                   IconButton(
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(),
@@ -1595,27 +1710,13 @@ class NewsSnippetCollection extends StatelessWidget {
                     foregroundColor: KiColors.goldBright,
                     backgroundColor: KiColors.bgDeepTeal,
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24), side: const BorderSide(color: KiColors.goldAntique, width: 1.2)),
                   ),
                   onPressed: () => onRemoveBookmark!(article),
-                  icon: const Icon(Icons.bookmark_remove_rounded, size: 19),
-                  label: Text('Remove from bookmark', style: TextStyle(fontSize: isTv ? 15.5 : 14, fontWeight: FontWeight.w700)),
-                ),
-              ),
-            ],
-            if (onBookmark != null) ...[
-              const SizedBox(height: 12),
-              Center(
-                child: TextButton.icon(
-                  style: TextButton.styleFrom(
-                    foregroundColor: isBookmarked ? KiColors.bgDeepTeal : KiColors.goldBright,
-                    backgroundColor: isBookmarked ? KiColors.goldBright : KiColors.bgDeepTeal,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24), side: const BorderSide(color: KiColors.goldAntique, width: 1.2)),
-                  ),
-                  onPressed: () => onBookmark!(article),
-                  icon: Icon(isBookmarked ? Icons.bookmark_added_rounded : Icons.bookmark_add_rounded, size: 19),
-                  label: Text('Bookmark', style: TextStyle(fontSize: isTv ? 15.5 : 14, fontWeight: FontWeight.w700)),
+                  icon: const Icon(Icons.bookmark_remove_rounded, size: 18),
+                  label: Text('Remove from bookmark', style: TextStyle(fontSize: isTv ? 15 : 13.5, fontWeight: FontWeight.w700)),
                 ),
               ),
             ],
@@ -1714,16 +1815,12 @@ class ArticleReaderScreen extends StatefulWidget {
   final bool openedFromBookmarks;
   final List<NewsArticle> homeArticles;
   final int currentIndex;
-  final bool autoStartAudio;
-  final Map<String, String>? autoVoice;
   const ArticleReaderScreen({
     super.key,
     required this.article,
     required this.openedFromBookmarks,
     this.homeArticles = const [],
     this.currentIndex = -1,
-    this.autoStartAudio = false,
-    this.autoVoice,
   });
   @override
   State<ArticleReaderScreen> createState() => _ArticleReaderScreenState();
@@ -1733,12 +1830,14 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
   final ScrollController _scrollController = ScrollController();
   late NewsArticle _currentArticle;
   late int _currentIndex;
+  bool _isBookmarked = false;
   bool _isPinned = false;
   bool _isSpeaking = false;
   bool _isPaused = false;
   int _pauseEpoch = 0;
+  int _chunkBaseOffset = 0;
+  int _chunkSpokenOffset = 0;
   bool _stopRequested = false;
-  List _playableVoices = [];
   late String _resolvedGist;
   late String _resolvedFullText;
   @override
@@ -1747,12 +1846,12 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     _currentArticle = widget.article;
     _currentIndex = widget.currentIndex;
     _resolvedGist = _currentArticle.gist;
-    _resolvedFullText = CustomPortalStore.cleanArticleBodyText(_currentArticle.fullText);
+    _resolvedFullText = CustomPortalStore.cleanArticleBodyText(_currentArticle.fullText, headline: _currentArticle.headline, source: _currentArticle.source);
     _loadPinnedState();
     _ensureFullArticleBody();
     _initTts();
   }
-  Future<void> _ensureFullArticleBody({bool saveToBookmark = true}) async {
+  Future<void> _ensureFullArticleBody() async {
     final targetArticle = _currentArticle;
     final current = _resolvedFullText.trim();
     final needsFetch = current.length < 240 || current.toLowerCase() == targetArticle.headline.trim().toLowerCase();
@@ -1761,18 +1860,23 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     if (fetched.length > current.length && mounted && _currentArticle.id == targetArticle.id) {
       final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch('${targetArticle.headline} $fetched');
       final newGist = CustomPortalStore.buildCleanGist(fetched, targetArticle.headline, isBn);
-      final cleanedFetched = CustomPortalStore.cleanArticleBodyText(fetched);
+      final cleanedFetched = CustomPortalStore.cleanArticleBodyText(fetched, headline: targetArticle.headline, source: targetArticle.source);
       setState(() {
         _resolvedFullText = cleanedFetched;
         _resolvedGist = newGist;
       });
-      // Bookmarks are added only via the Home screen "Bookmark" button.
     }
   }
   Future<void> _loadPinnedState() async {
     final items = await BookmarkStore.loadAndPurgeExpired();
+    final bookmarked = items.any((b) => b.article.id == _currentArticle.id);
     final pinned = items.any((b) => b.article.id == _currentArticle.id && b.isPinned);
-    if (mounted) setState(() => _isPinned = pinned);
+    if (mounted) {
+      setState(() {
+        _isBookmarked = bookmarked;
+        _isPinned = pinned;
+      });
+    }
   }
   Future<void> _setWakeLock(bool acquire) async {
     if (kIsWeb) return;
@@ -1855,14 +1959,14 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     return {'name': '', 'locale': _currentArticle.lang == 'bn' ? 'bn-IN' : 'en-IN'};
   }
   Future<void> _initTts() async {
+    _tts.setProgressHandler((String text, int start, int end, String word) {
+      if (!_isPaused && !_stopRequested) {
+        _chunkSpokenOffset = _chunkBaseOffset + start;
+      }
+    });
     await _tts.awaitSpeakCompletion(true);
     await _tts.setVolume(1.0);
     await _tts.setSpeechRate(_currentArticle.lang == 'bn' ? 0.45 : 0.48);
-    final voices = await _refreshPlayableVoices();
-    if (widget.autoStartAudio && mounted && !_stopRequested) {
-      final chosen = _pickVoiceForNextArticle(widget.autoVoice, voices);
-      await _speakArticleInChunks(chosen);
-    }
   }
   int _voiceQualityScore(String name, String locale) {
     final lowName = name.toLowerCase();
@@ -1915,7 +2019,6 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
       final genderIndex = detected == 'male' ? ++maleCount : ++femaleCount;
       verified[i]['label'] = _formatVoiceLabel(rawName, verified[i]['locale'] ?? '', genderIndex);
     }
-    if (mounted) setState(() => _playableVoices = verified);
     return verified;
   }
   String _formatLocaleVariant(String locale) {
@@ -2013,25 +2116,35 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
       ),
     );
   }
+  Future<void> _stopAudioPlayback() async {
+    _stopRequested = true;
+    _isPaused = false;
+    _chunkBaseOffset = 0;
+    _chunkSpokenOffset = 0;
+    await _tts.stop();
+    await _setWakeLock(false);
+    if (mounted) {
+      setState(() {
+        _isSpeaking = false;
+        _isPaused = false;
+      });
+    }
+  }
   List<String> _splitIntoSpeakableChunks(String text) {
-    final sentences = text.split(RegExp(r'(?<=[।.!?])\s+'));
+    final sentences = text.split(RegExp(r'(?<=[।.!?])\s+|\n+'));
     final chunks = <String>[];
-    final buf = StringBuffer();
     for (final s in sentences) {
       final clean = s.trim();
       if (clean.isEmpty) continue;
-      if (buf.length + clean.length > 550 && buf.isNotEmpty) {
-        chunks.add(buf.toString().trim());
-        buf.clear();
-      }
-      buf.write('$clean ');
+      chunks.add(clean);
     }
-    if (buf.isNotEmpty) chunks.add(buf.toString().trim());
     return chunks;
   }
   Future<void> _speakArticleInChunks(Map<String, String> initialVoice) async {
     _stopRequested = false;
     _isPaused = false;
+    _chunkBaseOffset = 0;
+    _chunkSpokenOffset = 0;
     await _tts.stop();
     await _setWakeLock(true);
     if (mounted) {
@@ -2053,6 +2166,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
         final chunks = _splitIntoSpeakableChunks('${_currentArticle.headline}। $_resolvedFullText');
         var completedAll = true;
         var chunkIdx = 0;
+        var resumeOffset = 0;
         while (chunkIdx < chunks.length) {
           if (_stopRequested || !mounted) {
             completedAll = false;
@@ -2062,19 +2176,33 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
             await Future<void>.delayed(const Duration(milliseconds: 200));
             continue;
           }
+          final fullChunk = chunks[chunkIdx];
+          final safeOffset = (resumeOffset >= 0 && resumeOffset < fullChunk.length) ? resumeOffset : 0;
+          final textToSpeak = fullChunk.substring(safeOffset).trimLeft();
+          if (textToSpeak.isEmpty) {
+            resumeOffset = 0;
+            chunkIdx++;
+            continue;
+          }
+          _chunkBaseOffset = fullChunk.length - textToSpeak.length;
+          _chunkSpokenOffset = _chunkBaseOffset;
           final epoch = _pauseEpoch;
-          final result = await _tts.speak(chunks[chunkIdx]);
+          final result = await _tts.speak(textToSpeak);
           if (_stopRequested || !mounted) {
             completedAll = false;
             break;
           }
           if (_isPaused || _pauseEpoch != epoch) {
+            resumeOffset = _chunkSpokenOffset;
             continue;
           }
           if (result != 1 && !kIsWeb) {
             completedAll = false;
             break;
           }
+          resumeOffset = 0;
+          _chunkBaseOffset = 0;
+          _chunkSpokenOffset = 0;
           chunkIdx++;
         }
         if (!completedAll || _stopRequested || !mounted) break;
@@ -2106,13 +2234,13 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
           _currentArticle = nextArticle;
           _currentIndex = nextIndex;
           _resolvedGist = nextArticle.gist;
-          _resolvedFullText = CustomPortalStore.cleanArticleBodyText(nextArticle.fullText);
+          _resolvedFullText = CustomPortalStore.cleanArticleBodyText(nextArticle.fullText, headline: nextArticle.headline, source: nextArticle.source);
         });
         if (_scrollController.hasClients) {
           _scrollController.jumpTo(0);
         }
         unawaited(_loadPinnedState());
-        await _ensureFullArticleBody(saveToBookmark: false);
+        await _ensureFullArticleBody();
         if (_stopRequested || !mounted) break;
         final nextVoices = await _refreshPlayableVoices();
         if (_stopRequested || !mounted) break;
@@ -2147,13 +2275,25 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
     final next = await BookmarkStore.togglePin(_currentArticle.id);
     if (mounted) setState(() => _isPinned = next);
   }
+  Future<void> _bookmarkCurrentArticle() async {
+    await BookmarkStore.saveBookmark(_currentArticle);
+    if (mounted) setState(() => _isBookmarked = true);
+  }
   Future<void> _confirmRemoveBookmark() async {
-    _stopRequested = true;
-    unawaited(_setWakeLock(false));
-    await _tts.stop();
     await BookmarkStore.removePermanently(_currentArticle.id);
     if (!mounted) return;
-    Navigator.of(context).popUntil((route) => route.isFirst);
+    if (widget.openedFromBookmarks) {
+      _stopRequested = true;
+      unawaited(_setWakeLock(false));
+      await _tts.stop();
+      if (!mounted) return;
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    } else {
+      setState(() {
+        _isBookmarked = false;
+        _isPinned = false;
+      });
+    }
   }
   @override
   Widget build(BuildContext context) {
@@ -2166,17 +2306,56 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
         title: Row(
           children: [
             IconButton(tooltip: 'Back', icon: const Icon(Icons.arrow_back_rounded, color: KiColors.tealTextSoft), onPressed: () => Navigator.of(context).pop()),
-            ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: _isSpeaking ? KiColors.goldAntique : KiColors.goldBright,
-                foregroundColor: KiColors.bgDeepTeal,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+            if (!_isSpeaking)
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: KiColors.goldBright,
+                  foregroundColor: KiColors.bgDeepTeal,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                ),
+                onPressed: _openAudioNewsPicker,
+                icon: const Icon(Icons.volume_up_rounded, size: 20),
+                label: const Text('Read News For Me', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
+              )
+            else
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: KiColors.goldAntique,
+                          foregroundColor: KiColors.bgDeepTeal,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                        ),
+                        onPressed: _openAudioNewsPicker,
+                        icon: Icon(_isPaused ? Icons.play_circle_rounded : Icons.pause_circle_rounded, size: 18),
+                        label: Text(_isPaused ? 'Resume Audio' : 'Pause Audio', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: KiColors.goldBright,
+                          foregroundColor: KiColors.bgDeepTeal,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                        ),
+                        onPressed: _stopAudioPlayback,
+                        icon: const Icon(Icons.stop_circle_rounded, size: 18),
+                        label: const Text('Stop Audio', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              onPressed: _openAudioNewsPicker,
-              icon: Icon(_isSpeaking ? (_isPaused ? Icons.play_circle_rounded : Icons.pause_circle_rounded) : Icons.volume_up_rounded, size: 20),
-              label: Text(_isSpeaking ? 'Pause Audio' : 'Read News For Me', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
-            ),
           ],
         ),
         actions: [
@@ -2238,7 +2417,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
       bottomNavigationBar: SafeArea(
         child: Container(
           margin: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           decoration: BoxDecoration(
             color: KiColors.appBarTeal,
             borderRadius: BorderRadius.circular(30),
@@ -2249,9 +2428,9 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
             heightFactor: 1.0,
             child: TextButton.icon(
               style: TextButton.styleFrom(foregroundColor: KiColors.goldBright, padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8)),
-              onPressed: _confirmRemoveBookmark,
-              icon: const Icon(Icons.bookmark_remove_rounded, size: 21),
-              label: Text('Remove from bookmark', style: TextStyle(fontSize: isTvOrWide ? 17 : 15, fontWeight: FontWeight.w700)),
+              onPressed: _isBookmarked ? _confirmRemoveBookmark : _bookmarkCurrentArticle,
+              icon: Icon(_isBookmarked ? Icons.bookmark_remove_rounded : Icons.bookmark_add_rounded, size: 21),
+              label: Text(_isBookmarked ? 'Remove from bookmark' : 'Bookmark', style: TextStyle(fontSize: isTvOrWide ? 17 : 15, fontWeight: FontWeight.w700)),
             ),
           ),
         ),
