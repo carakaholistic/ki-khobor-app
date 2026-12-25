@@ -152,10 +152,15 @@ class BookmarkStore {
     await _saveAll(list);
     return rec;
   }
-  static Future<bool> togglePin(String articleId) async {
+  static Future<bool> togglePin(String articleId, {NewsArticle? article}) async {
     final list = await loadAndPurgeExpired();
     final idx = list.indexWhere((b) => b.article.id == articleId);
-    if (idx < 0) return false;
+    if (idx < 0) {
+      if (article == null) return false;
+      list.insert(0, BookmarkRecord(article: article, clickedAtMs: DateTime.now().millisecondsSinceEpoch, isPinned: true));
+      await _saveAll(list);
+      return true;
+    }
     final nextPinned = !list[idx].isPinned;
     list[idx] = list[idx].copyWith(isPinned: nextPinned);
     await _saveAll(list);
@@ -616,13 +621,34 @@ class CustomPortalStore {
     'দিয়ে', 'নেই', 'নয়', 'নয়', 'কী', 'কি', 'কে', 'কেন', 'যেন', 'সব', 'কিছু',
     'অনেক', 'বেশি', 'কম', 'থাকে', 'থাকেন', 'বলেছেন', 'হল', 'হলো', 'ছিল', 'ছিলেন',
   };
+  static final RegExp _enWordRe = RegExp(r'[a-zA-Z0-9]{3,}');
+  static final RegExp _bnWordRe = RegExp(r'[\u0980-\u09FF]{2,}');
+  static final RegExp _bnCharRe = RegExp(r'[\u0980-\u09FF]');
+  static final RegExp _chromeUrlRe = RegExp(r'https?://|www\.|@[a-z0-9_]+|#[a-z0-9_\u0980-\u09FF]+|©|all rights reserved', caseSensitive: false);
+  static final RegExp _chromeTimeRe = RegExp(r'\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm|ist|utc|gmt)?\b|(?:\bist\b|\butc\b|\bgmt\b)|[০-৯]{1,2}:[০-৯]{2}', caseSensitive: false);
+  static final RegExp _chromeDateRe = RegExp(
+    r'\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4})\b',
+    caseSensitive: false,
+  );
+  static final RegExp _chromeMetaRe = RegExp(
+    r'^\s*(?:(?:first\s+)?published|last\s+updated|updated|posted|written|edited|reported|compiled|curated|credits?|photo|image|video|source|courtesy|tags?|topics?|category|by\s+[a-z]|our\s+bureau|special\s+correspondent|staff\s+reporter|news\s+desk|web\s+desk|নিজস্ব\s*(?:সংবাদদাতা|প্রতিবেদন)|ওয়ে?ব\s*ডেস্ক|প্রকাশিত|আপডেট|প্রকাশের\s*সময়|প্রকাশের\s*সময়|ছবি\s*[:ঃ-]|সূত্র\s*[:ঃ-])',
+    caseSensitive: false,
+  );
+  static final RegExp _chromePromoRe = RegExp(
+    r'(?:\b(?:follow\s+us|share\s+(?:this|the|on)|subscribe|sign\s+up|join\s+our|download\s+(?:the|our)\s+app|click\s+here|tap\s+here|whatsapp\s+channel|telegram\s+channel|google\s+news|facebook|instagram|twitter|youtube|newsletter|advertisement|sponsored|must\s+read|read\s+(?:more|also)|also\s+read|related\s+(?:news|stories|articles)|trending\s+now|watch\s+(?:video|now|here)|stay\s+updated|get\s+the\s+latest|comment\s+below)\b|আরও\s*প[ড়ড়]ুন|আরো\s*প[ড়ড়]ুন|এটাও\s*প[ড়ড়]ুন|ফলো\s*করুন|শেয়?ার\s*করুন|সাবস্ক্রাইব|হোয়াটসঅ্যাপ\s*চ্যানেল|টেলিগ্রাম|গুগল\s*নিউজ|ভিডিও\s*দেখুন|দেখুন\s*ভিডিও|সম্পর্কিত\s*(?:খবর|প্রতিবেদন)|সংশ্লিষ্ট\s*খবর)',
+    caseSensitive: false,
+  );
+  static final RegExp _chromeNavRe = RegExp(r'[|•]{2,}');
+  static final RegExp _sentenceSplitRe = RegExp(r'(?<=[।.!?])\s+');
+  static final RegExp _multiSpaceRe = RegExp(r'[ \t]{2,}');
+  static final RegExp _sentenceEndRe = RegExp(r'[।.!?]$');
   static Set<String> _extractMeaningfulTokens(String text) {
     final tokens = <String>{};
-    for (final m in RegExp(r'[a-zA-Z0-9]{3,}').allMatches(text.toLowerCase())) {
+    for (final m in _enWordRe.allMatches(text.toLowerCase())) {
       final w = m.group(0)!;
       if (!_enStopWords.contains(w)) tokens.add(w);
     }
-    for (final m in RegExp(r'[\u0980-\u09FF]{2,}').allMatches(text)) {
+    for (final m in _bnWordRe.allMatches(text)) {
       final w = m.group(0)!;
       if (!_bnStopWords.contains(w)) tokens.add(w);
     }
@@ -630,16 +656,15 @@ class CustomPortalStore {
   }
   static bool _tokensOverlap(Set<String> a, Set<String> b) {
     if (a.isEmpty || b.isEmpty) return false;
+    final bStems = <String>{};
+    for (final u in b) {
+      final stemLen = _bnCharRe.hasMatch(u) ? 3 : 4;
+      if (u.length >= stemLen) bStems.add(u.substring(0, stemLen));
+    }
     for (final t in a) {
       if (b.contains(t)) return true;
-      final isBn = RegExp(r'[\u0980-\u09FF]').hasMatch(t);
-      final stemLen = isBn ? 3 : 4;
-      if (t.length >= stemLen) {
-        final stem = t.substring(0, stemLen);
-        for (final u in b) {
-          if (u.length >= stemLen && u.startsWith(stem)) return true;
-        }
-      }
+      final stemLen = _bnCharRe.hasMatch(t) ? 3 : 4;
+      if (t.length >= stemLen && bStems.contains(t.substring(0, stemLen))) return true;
     }
     return false;
   }
@@ -648,32 +673,11 @@ class CustomPortalStore {
     if (s.isEmpty) return true;
     final low = s.toLowerCase();
     if (source.trim().isNotEmpty && low == source.trim().toLowerCase()) return true;
-    if (RegExp(r'https?://|www\.|@[a-z0-9_]+|#[a-z0-9_\u0980-\u09FF]+|©|all rights reserved', caseSensitive: false).hasMatch(s)) {
-      return true;
-    }
-    // Standalone date/time/timezone/publication metadata lines
-    final hasTimeOrZone = RegExp(r'\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm|ist|utc|gmt)?\b|(?:\bist\b|\butc\b|\bgmt\b)|[০-৯]{1,2}:[০-৯]{2}', caseSensitive: false).hasMatch(s);
-    final hasDatePattern = RegExp(
-      r'\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4})\b',
-      caseSensitive: false,
-    ).hasMatch(s);
-    if ((hasTimeOrZone || hasDatePattern) && s.length < 130) return true;
-    // Publication metadata / byline / desk / credit prefixes
-    if (RegExp(
-      r'^\s*(?:(?:first\s+)?published|last\s+updated|updated|posted|written|edited|reported|compiled|curated|credits?|photo|image|video|source|courtesy|tags?|topics?|category|by\s+[a-z]|our\s+bureau|special\s+correspondent|staff\s+reporter|news\s+desk|web\s+desk|নিজস্ব\s*(?:সংবাদদাতা|প্রতিবেদন)|ওয়ে?ব\s*ডেস্ক|প্রকাশিত|আপডেট|প্রকাশের\s*সময়|প্রকাশের\s*সময়|ছবি\s*[:ঃ-]|সূত্র\s*[:ঃ-])',
-      caseSensitive: false,
-    ).hasMatch(s) && s.length < 180) {
-      return true;
-    }
-    // Promotional, follow, share, subscribe, app-download, or cross-link prompts
-    if (RegExp(
-      r'(?:\b(?:follow\s+us|share\s+(?:this|the|on)|subscribe|sign\s+up|join\s+our|download\s+(?:the|our)\s+app|click\s+here|tap\s+here|whatsapp\s+channel|telegram\s+channel|google\s+news|facebook|instagram|twitter|youtube|newsletter|advertisement|sponsored|must\s+read|read\s+(?:more|also)|also\s+read|related\s+(?:news|stories|articles)|trending\s+now|watch\s+(?:video|now|here)|stay\s+updated|get\s+the\s+latest|comment\s+below)\b|আরও\s*প[ড়ড়]ুন|আরো\s*প[ড়ড়]ুন|এটাও\s*প[ড়ড়]ুন|ফলো\s*করুন|শেয়?ার\s*করুন|সাবস্ক্রাইব|হোয়াটসঅ্যাপ\s*চ্যানেল|টেলিগ্রাম|গুগল\s*নিউজ|ভিডিও\s*দেখুন|দেখুন\s*ভিডিও|সম্পর্কিত\s*(?:খবর|প্রতিবেদন)|সংশ্লিষ্ট\s*খবর)',
-      caseSensitive: false,
-    ).hasMatch(s) && s.length < 220) {
-      return true;
-    }
-    // Pipe/bullet navigation menus or tag lists
-    if (RegExp(r'[|•]{2,}').hasMatch(s) && s.length < 160) return true;
+    if (_chromeUrlRe.hasMatch(s)) return true;
+    if ((_chromeTimeRe.hasMatch(s) || _chromeDateRe.hasMatch(s)) && s.length < 130) return true;
+    if (_chromeMetaRe.hasMatch(s) && s.length < 180) return true;
+    if (_chromePromoRe.hasMatch(s) && s.length < 220) return true;
+    if (_chromeNavRe.hasMatch(s) && s.length < 160) return true;
     return false;
   }
   static String cleanArticleBodyText(String rawText, {String headline = '', String source = ''}) {
@@ -685,7 +689,7 @@ class CustomPortalStore {
       final trimmed = rawLine.trim();
       if (trimmed.isEmpty) continue;
       if (_isPublicationOrChromeSegment(trimmed, source: source)) continue;
-      final parts = trimmed.split(RegExp(r'(?<=[।.!?])\s+'));
+      final parts = trimmed.split(_sentenceSplitRe);
       final keptParts = <String>[];
       for (final p in parts) {
         final seg = p.trim();
@@ -693,7 +697,7 @@ class CustomPortalStore {
         if (_isPublicationOrChromeSegment(seg, source: source)) continue;
         keptParts.add(seg);
       }
-      final joined = keptParts.join(' ').replaceAll(RegExp(r'[ \t]{2,}'), ' ').trim();
+      final joined = keptParts.join(' ').replaceAll(_multiSpaceRe, ' ').trim();
       if (joined.isNotEmpty) candidateParas.add(joined);
     }
     if (candidateParas.isEmpty) return '';
@@ -707,7 +711,7 @@ class CustomPortalStore {
     for (var i = 0; i < candidateParas.length; i++) {
       final p = candidateParas[i];
       final isEdge = (i == 0 || i == candidateParas.length - 1);
-      final hasSentenceEnd = RegExp(r'[।.!?]$').hasMatch(p);
+      final hasSentenceEnd = _sentenceEndRe.hasMatch(p);
       final pTokens = _extractMeaningfulTokens(p);
       // Drop short stray/unrelated phrases that bear no meaning to caption or story
       if (coreTokens.isNotEmpty && p.length < 110 && (!_tokensOverlap(pTokens, coreTokens))) {
@@ -846,8 +850,12 @@ class _TvFocusableCardState extends State<TvFocusableCard> {
   Widget build(BuildContext context) {
     return Focus(
       onFocusChange: (hasFocus) {
-        setState(() => _focused = hasFocus);
-        if (hasFocus) {
+        final isDpad = FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
+        final nextFocused = hasFocus && isDpad;
+        if (_focused != nextFocused) {
+          setState(() => _focused = nextFocused);
+        }
+        if (nextFocused) {
           Scrollable.ensureVisible(context, duration: const Duration(milliseconds: 220), alignment: 0.35, curve: Curves.easeOut);
         }
       },
@@ -859,6 +867,7 @@ class _TvFocusableCardState extends State<TvFocusableCard> {
         return KeyEventResult.ignored;
       },
       child: InkWell(
+        canRequestFocus: false,
         onTap: widget.onTap,
         borderRadius: widget.borderRadius,
         child: AnimatedContainer(
@@ -923,8 +932,7 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
     return _articles.where((a) {
       final langOk = _selectedLanguage == 'all' || a.lang == _selectedLanguage;
       final sourceOk = _selectedSource == 'all' || a.source.trim().toLowerCase() == _selectedSource.trim().toLowerCase();
-      final bodyOk = CustomPortalStore.hasHeadlineBodyRelevance(a);
-      return langOk && sourceOk && bodyOk;
+      return langOk && sourceOk;
     }).toList();
   }
   @override
@@ -959,7 +967,7 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
       _parseBackendPortals(data);
       final cachedList = (data['articles'] as List? ?? [])
           .map((e) => NewsArticle.fromJson(e as Map<String, dynamic>))
-          .where((a) => a.headline.isNotEmpty && a.fullText.isNotEmpty && a.isWithin36Hours())
+          .where((a) => a.headline.isNotEmpty && a.fullText.isNotEmpty && a.isWithin36Hours() && CustomPortalStore.hasHeadlineBodyRelevance(a))
           .toList();
       if (cachedList.isNotEmpty && mounted) {
         cachedList.sort((a, b) => b.publishedAt.compareTo(a.publishedAt));
@@ -1016,6 +1024,7 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
           return const AlertDialog(
             content: Text(
               'You will be now redirected to download the latest update. Grant all permissions to the prompts for safely allowing latest app version update.',
+              textAlign: TextAlign.center,
               style: TextStyle(color: KiColors.goldSoft, fontSize: 16, height: 1.45),
             ),
           );
@@ -1050,7 +1059,7 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
 
       final list = (data['articles'] as List? ?? [])
           .map((e) => NewsArticle.fromJson(e as Map<String, dynamic>))
-          .where((a) => a.headline.isNotEmpty && a.fullText.isNotEmpty && a.isWithin36Hours())
+          .where((a) => a.headline.isNotEmpty && a.fullText.isNotEmpty && a.isWithin36Hours() && CustomPortalStore.hasHeadlineBodyRelevance(a))
           .toList();
       list.sort((a, b) => b.publishedAt.compareTo(a.publishedAt));
       if (mounted) {
@@ -1127,11 +1136,13 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
     final accepted = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('New News Source Found', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        title: const Text('New News Source Found', textAlign: TextAlign.center, style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
         content: Text(
           '$name news-source has been found online. Would you like to add it to the news-articles database?',
+          textAlign: TextAlign.center,
           style: const TextStyle(color: KiColors.goldSoft, fontSize: 16, height: 1.45),
         ),
+        actionsAlignment: MainAxisAlignment.center,
         actions: [
           OutlinedButton(
             style: OutlinedButton.styleFrom(foregroundColor: KiColors.tealTextSoft, side: const BorderSide(color: KiColors.goldAntique)),
@@ -1190,7 +1201,8 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Filter News Language', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        title: const Text('Filter News Language', textAlign: TextAlign.center, style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        actionsAlignment: MainAxisAlignment.center,
         content: SizedBox(
           width: 380,
           child: Column(
@@ -1225,7 +1237,8 @@ class _HomeFeedScreenState extends State<HomeFeedScreen> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Filter News Source', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        title: const Text('Filter News Source', textAlign: TextAlign.center, style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        actionsAlignment: MainAxisAlignment.center,
         content: SizedBox(
           width: 380,
           height: 360,
@@ -1290,15 +1303,17 @@ String? errorMsg;
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlgState) => AlertDialog(
-          title: const Text('Add New News Portal', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+          title: const Text('Add New News Portal', textAlign: TextAlign.center, style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+          actionsAlignment: MainAxisAlignment.center,
           content: SizedBox(
             width: 420,
             child: Column(
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 const Text(
                   'Enter the link of the news portal/feed from which you would like to view the news',
+                  textAlign: TextAlign.center,
                   style: TextStyle(color: KiColors.goldSoft, fontSize: 15.5, height: 1.45),
                 ),
                 const SizedBox(height: 14),
@@ -1344,16 +1359,17 @@ ElevatedButton(
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Web App Link', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        title: const Text('Web App Link', textAlign: TextAlign.center, style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold)),
+        actionsAlignment: MainAxisAlignment.center,
         content: SizedBox(
           width: 420,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text('Open this app in any browser', style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, fontWeight: FontWeight.w600)),
+              const Text('Open this app in any browser', textAlign: TextAlign.center, style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, fontWeight: FontWeight.w600)),
               const SizedBox(height: 6),
-              const SelectableText(kWebAppUrl, style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13.5)),
+              const SelectableText(kWebAppUrl, textAlign: TextAlign.center, style: TextStyle(color: KiColors.tealTextSoft, fontSize: 13.5)),
               const SizedBox(height: 10),
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(foregroundColor: KiColors.goldBright, side: const BorderSide(color: KiColors.goldBright, width: 1.4)),
@@ -1365,7 +1381,7 @@ ElevatedButton(
                 label: const Text('Copy Link', style: TextStyle(fontWeight: FontWeight.bold)),
               ),
               const Padding(padding: EdgeInsets.symmetric(vertical: 14), child: Divider(color: KiColors.borderTeal)),
-              const Text('Want to download the app?', style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, fontWeight: FontWeight.w600)),
+              const Text('Want to download the app?', textAlign: TextAlign.center, style: TextStyle(color: KiColors.goldSoft, fontSize: 16.5, fontWeight: FontWeight.w600)),
               const SizedBox(height: 10),
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(backgroundColor: KiColors.goldBright, foregroundColor: KiColors.bgDeepTeal),
@@ -2074,7 +2090,8 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
         builder: (ctx, setDialogState) => AlertDialog(
           title: Row(
             children: [
-              const Expanded(child: Text('Active Voices', style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold, fontSize: 18))),
+              const SizedBox(width: 40),
+              const Expanded(child: Text('Active Voices', textAlign: TextAlign.center, style: TextStyle(color: KiColors.goldBright, fontWeight: FontWeight.bold, fontSize: 18))),
               IconButton(
                 tooltip: 'Refresh Playable Voices',
                 icon: const Icon(Icons.refresh_rounded, color: KiColors.goldBright),
@@ -2085,11 +2102,13 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
               ),
             ],
           ),
+          actionsAlignment: MainAxisAlignment.center,
           content: SizedBox(
             width: 440,
             child: voices.isEmpty
                 ? const Text(
                     'No installed voice pack found for this language on this device.\n\n1. Install free FOSS VoxSherpa-TTS (or download Bengali/Indian English voice data under Android Settings → Accessibility → Text-to-speech output).\n2. Tap the Refresh icon above.',
+                    textAlign: TextAlign.center,
                     style: TextStyle(color: KiColors.tealTextSoft, fontSize: 15, height: 1.5),
                   )
                 : ListView.separated(
@@ -2272,8 +2291,13 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
 
   // === [20] ARTICLE READER LAYOUT: Top-Right Heart, Scrollable Article & Floating Bottom Remove Tab ===
   Future<void> _toggleHeart() async {
-    final next = await BookmarkStore.togglePin(_currentArticle.id);
-    if (mounted) setState(() => _isPinned = next);
+    final next = await BookmarkStore.togglePin(_currentArticle.id, article: _currentArticle);
+    if (mounted) {
+      setState(() {
+        _isPinned = next;
+        if (next) _isBookmarked = true;
+      });
+    }
   }
   Future<void> _bookmarkCurrentArticle() async {
     await BookmarkStore.saveBookmark(_currentArticle);
